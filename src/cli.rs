@@ -3,6 +3,7 @@ use crate::caffeine::{self, Mode};
 use crate::command;
 use crate::doctor;
 use crate::launcher;
+use crate::models;
 use crate::notify;
 use crate::paths::Paths;
 use crate::profiles;
@@ -33,6 +34,17 @@ pub fn dispatch(paths: &Paths, args: Vec<OsString>) -> Result<i32> {
             Ok(0)
         }
         Some("profile") => profile(paths, &args[1..]),
+        Some("models") => match args.get(1).and_then(|value| value.to_str()) {
+            Some("list") | None => {
+                models::list(paths)?;
+                Ok(0)
+            }
+            Some("refresh") => {
+                models::refresh(paths)?;
+                Ok(0)
+            }
+            _ => bail!("usage: codexify models list|refresh"),
+        },
         Some("notify") => notification(paths, &args[1..]),
         Some("caffeine") => caffeine_command(paths, &args[1..]),
         Some("backup") => backup_command(paths, &args[1..]),
@@ -86,7 +98,15 @@ fn profile(paths: &Paths, args: &[OsString]) -> Result<i32> {
             paths,
             text_arg(args, 1, "usage: codexify profile reset <preset>")?,
         )?,
-        _ => bail!("usage: codexify profile list|show|add|use|remove|reset"),
+        Some("run") => {
+            let name = text_arg(
+                args,
+                1,
+                "usage: codexify profile run <name> [CODEX_ARGS...]",
+            )?;
+            return profiles::run_profile(paths, name, &args[2..]);
+        }
+        _ => bail!("usage: codexify profile list|show|add|use|remove|reset|run"),
     }
     Ok(0)
 }
@@ -243,7 +263,7 @@ fn option_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
 
 pub fn print_help() {
     println!(
-        "codexify {version}\n\nA practical Codex CLI toolbelt. Unknown options and commands are passed to Codex. Leading --caffeine options are consumed only by Codexify.\n\nUSAGE:\n  codexify [--caffeine[=system|display]] [CODEX_ARGS...]\n  codexify <COMMAND>\n\nCOMMANDS:\n  use <model|preset> [effort]       Select a model or editable preset\n  reset                             Restore Codex's native model settings\n  profile list|show|add|use|remove|reset  Manage editable profiles\n  notify on|off|status|test         Manage completion and approval notifications\n  caffeine on|off|status            Manage persistent keep-awake mode\n  backup init|push|pull|import      Back up the global allow-list\n  backup status|auto|hooks|off      Manage bounded backup automation\n  codex [ARGS...]                   Forward exact arguments to native Codex\n  sync [ARGS...]                    Delegate project synchronization to Conforme\n  status                            Show the effective Codexify state\n  doctor                            Diagnose dependencies and configuration\n  config                            Print configuration paths\n  purge                             Restore managed settings and remove Codexify state\n  help                              Show this help\n  version                           Show the version\n\nPRESETS:\n  quality · balanced · fast\n\nNo configuration is changed until an explicit management command is run.",
+        "codexify {version}\n\nA practical Codex CLI toolbelt. Unknown options and commands are passed to Codex. Leading --caffeine options are consumed only by Codexify.\n\nUSAGE:\n  codexify [--caffeine[=system|display]] [CODEX_ARGS...]\n  codexify <COMMAND>\n\nCOMMANDS:\n  use <model|preset> [effort]       Select a model or editable preset\n  reset                             Restore Codex's native model settings\n  profile list|show|add|use|remove|reset  Manage editable profiles\n  profile run <name> [CODEX_ARGS...] Launch a profile for this invocation only\n  models list|refresh               Inspect and refresh the Codex model catalog\n  notify on|off|status|test         Manage completion and approval notifications\n  caffeine on|off|status            Manage persistent keep-awake mode\n  backup init|push|pull|import      Back up the global allow-list\n  backup status|auto|hooks|off      Manage bounded backup automation\n  codex [ARGS...]                   Forward exact arguments to native Codex\n  sync [ARGS...]                    Delegate project synchronization to Conforme\n  status                            Show the effective Codexify state\n  doctor                            Diagnose dependencies and configuration\n  config                            Print configuration paths\n  purge                             Restore managed settings and remove Codexify state\n  help                              Show this help\n  version                           Show the version\n\nPRESETS:\n  quality · balanced · fast\n\nNo configuration is changed until an explicit management command is run.",
         version = crate::VERSION
     );
 }

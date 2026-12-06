@@ -7,6 +7,7 @@ pub mod doctor;
 pub mod fsutil;
 mod hooks;
 pub mod launcher;
+pub mod models;
 pub mod notify;
 pub mod paths;
 pub mod profiles;

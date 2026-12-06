@@ -1,0 +1,13 @@
+# Built-in presets follow Codex’s native model catalog, not hardcoded versions.
+# See README for custom profiles. This is an example, not a required runtime file.
+[profiles.quality]
+model = "auto:quality"
+effort = "xhigh"
+
+[profiles.balanced]
+model = "auto:balanced"
+effort = "high"
+
+[profiles.fast]
+model = "auto:balanced"
+effort = "medium"

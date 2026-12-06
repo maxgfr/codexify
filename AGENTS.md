@@ -4,7 +4,8 @@
 
 - `src/cli.rs` owns dispatch and the intentional boundary between Codexify commands and exact Codex pass-through.
 - `src/codex_config.rs`, `src/fsutil.rs`, and `src/state.rs` own reversible, atomic user-config edits.
-- `src/profiles.rs` owns model/profile selection.
+- `src/profiles.rs` owns model/profile selection and one-shot profile launches.
+- `src/models.rs` reads Codex model catalogs and resolves automatic selectors; it must never read auth files or perform discovery on ordinary launch.
 - `src/notify.rs` owns terminal/OS notification delivery and the managed `PermissionRequest` hook.
 - `src/caffeine.rs` and `src/launcher.rs` own child lifetime and keep-awake behavior.
 - `src/backup.rs` owns the global allow-list, portability transform, secret gate, Git/gist transports, restore diff, and automation hook.

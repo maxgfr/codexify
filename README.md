@@ -26,7 +26,7 @@ Prebuilt release binaries are available for macOS and Linux on ARM64 and x86-64.
 ```sh
 codexify
 codexify exec "explain this repository"
-codexify --model gpt-6-luna
+codexify profile run fast
 codexify --caffeine
 codexify --caffeine=display exec "run the test suite"
 codexify codex doctor
@@ -37,30 +37,40 @@ Unknown options and commands are forwarded unchanged. Only leading `--caffeine[=
 
 ## Models and profiles
 
-Codex's native model selection is untouched until you opt in:
+Codex's native model selection is untouched until you opt in.
 
 ```sh
-codexify use quality
-codexify use gpt-6-luna max
-codexify reset
-
+codexify models list
+codexify models refresh
 codexify profile list
 codexify profile show balanced
-codexify profile add review gpt-6-luna max
+
+codexify use quality                 # persistent selection
+codexify profile run balanced exec "review the changes"  # one invocation only
+codexify reset                       # restore previous Codex settings
+
+codexify profile add review auto:quality max
+codexify profile add visual auto:family:terra medium
 codexify profile use review
 codexify profile remove review
-codexify profile reset balanced # restore automatic defaults
+codexify profile reset balanced      # restore automatic defaults
 ```
 
-The editable presets live in `~/.codexify/profiles.toml`:
+The editable presets live in `~/.codexify/profiles.toml`. They use **version-independent selectors**, resolved from the installed Codex model catalog each time a profile is shown or used:
 
-| Preset | Default model | Effort |
-| --- | --- | --- |
-| `quality` | `gpt-6.2-astra` | `xhigh` |
-| `balanced` | `gpt-6.2-sol` | `high` |
-| `fast` | `gpt-6.2-sol` | `medium` |
+| Preset | Selector | Preferred model family | Requested effort |
+| --- | --- | --- | --- |
+| `quality` | `auto:quality` | Astra | `xhigh` |
+| `balanced` | `auto:balanced` | Sol | `high` |
+| `fast` | `auto:balanced` | Sol | `medium` |
 
-Accepted efforts are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; each model supports a subset. The defaults reflect the [current Codex models](https://learn.chatgpt.com/docs/models?surface=cli). Availability depends on your plan and client; use Codex's `/model` picker to check. On the next profile command after an upgrade, unchanged built-in presets automatically follow the shipped defaults (including exact legacy default values from older releases). Saved custom profiles and manually edited presets are not overwritten; `profile add` pins even an identical value. Deleted presets stay deleted. Use `codexify profile reset <quality|balanced|fast>` to restore a shipped preset and re-enable future automatic updates. Only `use` or `profile use` changes Codex’s active model. `reset` restores the exact pre-Codexify `model` and `model_reasoning_effort` values, including absence.
+Codex's listed models are ordered by their catalog priority. An automatic selector prefers its family, excludes hidden and superseded entries when their replacements are available, and falls back to the highest-priority visible text model if that family is absent. The requested effort is reduced to the nearest supported lower level when necessary; if none is known, Codex's native default is used. This is a catalog-based preference, not a benchmark or a guarantee of model entitlement.
+
+Catalog discovery reads a configured `model_catalog_json` or Codex's native local catalog first. If neither is available, the native OpenAI provider can use the catalog bundled with the installed CLI (account availability may differ). `models refresh` delegates refresh to [Codex's model discovery command](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-debug-models), with a time limit, and saves only visible model metadata for offline use. Custom providers require their own configured or refreshed catalog. No authentication files are read by Codexify, and no model discovery runs during ordinary Codex launch. If discovery fails, choose an explicit model or refresh the catalog.
+
+Accepted efforts are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; each model supports a subset. You can pin any model with `codexify profile add NAME MODEL_ID EFFORT` or use the automatic selectors in your own profiles. `auto:recommended` always selects the highest-priority eligible model regardless of its name; `auto:family:<name>` prefers any named family (for example, `auto:family:terra`) and falls back to the catalog recommendation if unavailable. Existing unchanged built-in presets migrate from older releases; custom profiles and manually edited presets remain unchanged, and deleted presets stay deleted. Use `codexify profile reset <quality|balanced|fast>` to restore an automatic preset.
+
+`use` and `profile use` persist the resolved model and effort; repeat them to apply the latest resolution. `profile run <name> [CODEX_ARGS...]` instead passes per-invocation config overrides, leaving `config.toml` unchanged. Profiles without an explicit resolved effort do not pass an effort override for one-shot launches. Native arguments after the profile name are forwarded unchanged. `reset` restores the exact pre-Codexify model and reasoning settings, including absence.
 
 ## Reliable notifications
 

@@ -1,3 +1,21 @@
+## Unreleased
+
+### Added
+
+- Catalog-backed automatic model selectors resolve the quality and balanced
+  families using Codex's own priority and supported reasoning levels; custom
+  profiles can also follow any family or the catalog recommendation.
+- `models list` and `models refresh` expose picker-visible catalog metadata
+  without printing raw model instructions or authentication details.
+- `profile run <name> [CODEX_ARGS...]` launches a temporary profile without
+  changing global Codex settings.
+
+### Changed
+
+- Convert unchanged built-in presets to version-independent selectors while
+  preserving pinned models, desired reasoning levels, custom profiles and
+  deleted presets. No version-specific model IDs are needed for future releases.
+
 # [0.3.0](https://github.com/maxgfr/codexify/compare/v0.2.6...v0.3.0) (2026-12-06)
 
 
@@ -5,7 +23,7 @@
 
 * modernize Codexify and automatically refresh default profiles ([adabb4a](https://github.com/maxgfr/codexify/commit/adabb4ae1c32eb8d8b3f8b0e6aae650d45235efc))
 
-## Unreleased
+### Detailed changes
 
 ### Added
 

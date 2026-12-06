@@ -21,6 +21,11 @@ impl Sandbox {
         let state = temp.path().join("codexify");
         let bin = temp.path().join("bin");
         fs::create_dir_all(&codex).unwrap();
+        fs::write(
+            codex.join("models_cache.json"),
+            include_str!("fixtures/models-current.json"),
+        )
+        .unwrap();
         fs::create_dir_all(&bin).unwrap();
         Self {
             temp,
@@ -1184,5 +1189,303 @@ fast = { model = "previous-fast", effort = "low" }
         .assert()
         .success()
         .stdout(predicates::str::contains("fast").not());
+    assert!(!sandbox.codex.join("config.toml").exists());
+}
+
+#[test]
+fn automatic_profiles_follow_future_catalogs_without_rewriting_pinned_profiles() {
+    // FR-001 catalog-backed selectors resolve future model versions and supported efforts.
+    let sandbox = Sandbox::new();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tgpt-6.2-astra\txhigh"));
+    sandbox
+        .command()
+        .args(["profile", "add", "fixed", "my-fixed-model", "high"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["profile", "add", "frontier", "auto:family:astra", "xhigh"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args([
+            "profile",
+            "add",
+            "native-choice",
+            "auto:recommended",
+            "medium",
+        ])
+        .assert()
+        .success();
+    let profiles_path = sandbox.state.join("profiles.toml");
+    let before = fs::read_to_string(&profiles_path).unwrap();
+    assert!(before.contains("auto:quality"));
+    assert!(before.contains("auto:balanced"));
+    let future = serde_json::json!({"models": [
+        {"slug":"gpt-99.10-sol","visibility":"list","priority":1,"supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},
+        {"slug":"gpt-99.10-astra","visibility":"list","priority":2,"supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},
+        {"slug":"gpt-99.2-astra","visibility":"list","priority":7,"supported_reasoning_levels":[{"effort":"xhigh"}]},
+        {"slug":"gpt-100-astra","visibility":"hide","priority":0,"supported_reasoning_levels":[{"effort":"xhigh"}]},
+        {"slug":"gpt-98-sol","visibility":"list","priority":0,"upgrade":{"model":"gpt-99.10-sol"},"supported_reasoning_levels":[{"effort":"high"}]}
+    ]});
+    fs::write(
+        sandbox.codex.join("models_cache.json"),
+        serde_json::to_vec(&future).unwrap(),
+    )
+    .unwrap();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tgpt-99.10-astra\thigh"))
+        .stdout(predicates::str::contains("balanced\tgpt-99.10-sol\thigh"))
+        .stdout(predicates::str::contains("fast\tgpt-99.10-sol\tmedium"))
+        .stdout(predicates::str::contains("fixed\tmy-fixed-model\thigh"))
+        .stdout(predicates::str::contains("frontier\tgpt-99.10-astra\thigh"))
+        .stdout(predicates::str::contains(
+            "native-choice\tgpt-99.10-sol\tmedium",
+        ))
+        .stdout(predicates::str::contains("gpt-100-astra").not());
+    assert_eq!(fs::read_to_string(&profiles_path).unwrap(), before);
+    assert!(!sandbox.codex.join("config.toml").exists());
+    sandbox
+        .command()
+        .args(["profile", "show", "quality"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("selector = auto:quality"))
+        .stdout(predicates::str::contains("requested_effort = xhigh"))
+        .stdout(predicates::str::contains("source = Codex cache"));
+    sandbox
+        .command()
+        .args(["use", "quality"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(
+            "requested reasoning effort 'xhigh' unavailable",
+        ));
+    let config = fs::read_to_string(sandbox.codex.join("config.toml")).unwrap();
+    assert!(config.contains("model = \"gpt-99.10-astra\""));
+    assert!(config.contains("model_reasoning_effort = \"high\""));
+}
+
+#[test]
+fn explicit_custom_catalog_and_new_model_families_are_supported() {
+    // FR-001 use the configured catalog and its recommendation if the preferred family is absent.
+    let sandbox = Sandbox::new();
+    let catalog = serde_json::json!({"models": [
+        {"slug":"vendor/general", "visibility":"list", "priority":1, "supported_reasoning_levels":[{"effort":"medium"}]},
+        {"slug":"vendor/other", "visibility":"list", "priority":2, "supported_reasoning_levels":[{"effort":"high"}]},
+        {"slug":"vendor/hidden", "visibility":"hide", "priority":0}
+    ]});
+    fs::write(
+        sandbox.codex.join("custom-catalog.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sandbox.codex.join("config.toml"),
+        "model_provider = \"my-gateway\"\nmodel_catalog_json = \"custom-catalog.json\"\n",
+    )
+    .unwrap();
+    sandbox
+        .command()
+        .args(["models", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("source = configured catalog"))
+        .stdout(predicates::str::contains("vendor/general"))
+        .stdout(predicates::str::contains("vendor/hidden").not());
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tvendor/general\tmedium"))
+        .stdout(predicates::str::contains(
+            "balanced\tvendor/general\tmedium",
+        ));
+    sandbox.command().args(["use", "fast"]).assert().success();
+    assert!(
+        fs::read_to_string(sandbox.codex.join("config.toml"))
+            .unwrap()
+            .contains("model = \"vendor/general\"")
+    );
+}
+
+#[test]
+fn refreshing_uses_codex_and_saves_only_visible_model_metadata() {
+    // FR-001 refresh delegates authentication and discovery to Codex, not its auth files.
+    let sandbox = Sandbox::new();
+    let raw = sandbox.temp.path().join("remote-catalog.json");
+    let fixture = serde_json::json!({"identity":"private-metadata", "models": [
+        {"slug":"vendor/model", "visibility":"list", "priority":1,
+         "supported_reasoning_levels":[{"effort":"high"}], "base_instructions":"do not persist raw instructions"},
+        {"slug":"hidden-model", "visibility":"hide", "priority":0}
+    ]});
+    fs::write(&raw, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    fs::write(
+        sandbox.codex.join("config.toml"),
+        "model_provider = \"gateway\"\n",
+    )
+    .unwrap();
+    sandbox.script(
+        "codex",
+        &format!(
+            "test \"$#\" = 2\ntest \"$1 $2\" = 'debug models'\ncat '{}'",
+            raw.display()
+        ),
+    );
+    sandbox
+        .command()
+        .args(["models", "list"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("configured provider"));
+    sandbox
+        .command()
+        .args(["models", "refresh"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("vendor/model"))
+        .stdout(predicates::str::contains("hidden-model").not());
+    let cache = sandbox.state.join("models.json");
+    let snapshot = fs::read_to_string(&cache).unwrap();
+    for ignored in [
+        "private-metadata",
+        "base_instructions",
+        "do not persist",
+        "hidden-model",
+    ] {
+        assert!(!snapshot.contains(ignored));
+    }
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("balanced\tvendor/model\thigh"));
+    sandbox.script("codex", "exit 24");
+    sandbox
+        .command()
+        .args(["models", "refresh"])
+        .assert()
+        .failure();
+    assert_eq!(fs::read_to_string(&cache).unwrap(), snapshot);
+}
+
+#[test]
+fn missing_catalog_is_safe_and_bundled_fallback_is_explicit() {
+    // FR-001 no guessing model IDs when an old/offline Codex cannot provide a catalog.
+    let sandbox = Sandbox::new();
+    fs::remove_file(sandbox.codex.join("models_cache.json")).unwrap();
+    let config = sandbox.codex.join("config.toml");
+    fs::write(&config, "model = \"native\"\n").unwrap();
+    sandbox.script("codex", "exit 1");
+    sandbox
+        .command()
+        .args(["use", "quality"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "automatic model selection requires",
+        ));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "model = \"native\"\n");
+    assert!(!sandbox.state.join("state.json").exists());
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tauto:quality\txhigh"))
+        .stderr(predicates::str::contains("unresolved"));
+    let fixture = sandbox.temp.path().join("bundled.json");
+    fs::write(&fixture, include_str!("fixtures/models-current.json")).unwrap();
+    sandbox.script(
+        "codex",
+        &format!(
+            "test \"$*\" = 'debug models --bundled'\ncat '{}'",
+            fixture.display()
+        ),
+    );
+    sandbox
+        .command()
+        .args(["use", "quality"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(
+            "account availability is unverified",
+        ));
+    assert!(
+        fs::read_to_string(config)
+            .unwrap()
+            .contains("model = \"gpt-6.2-astra\"")
+    );
+}
+
+#[test]
+fn catalog_discovery_does_not_block_indefinitely() {
+    // FR-001 a hung Codex catalog command is bounded and leaves active settings alone.
+    let sandbox = Sandbox::new();
+    fs::remove_file(sandbox.codex.join("models_cache.json")).unwrap();
+    sandbox.script("codex", "sleep 20");
+    sandbox
+        .command()
+        .args(["use", "fast"])
+        .timeout(std::time::Duration::from_secs(6))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("time or size limit"));
+    assert!(!sandbox.codex.join("config.toml").exists());
+}
+
+#[test]
+fn profile_run_is_one_shot_and_preserves_every_forwarded_argument() {
+    // FR-003 only explicit one-shot overrides are added; the Codex config and exit code remain intact.
+    let sandbox = Sandbox::new();
+    let args = sandbox.temp.path().join("args");
+    sandbox.script(
+        "codex",
+        &format!("printf '%s\\n' \"$@\" > '{}'\nexit 27", args.display()),
+    );
+    let config = sandbox.codex.join("config.toml");
+    let original = "model = \"native\"\nmodel_reasoning_effort = \"low\"\n";
+    fs::write(&config, original).unwrap();
+    sandbox
+        .command()
+        .args([
+            "profile",
+            "run",
+            "balanced",
+            "exec",
+            "a prompt with spaces",
+            "--",
+            "--caffeine",
+        ])
+        .assert()
+        .code(27);
+    assert_eq!(
+        fs::read_to_string(args).unwrap(),
+        "-c\nmodel=\"gpt-6.2-sol\"\n-c\nmodel_reasoning_effort=\"high\"\nexec\na prompt with spaces\n--\n--caffeine\n"
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+    assert!(!sandbox.state.join("state.json").exists());
+}
+
+#[test]
+fn ordinary_passthrough_never_starts_model_discovery() {
+    // FR-003 normal launches remain exact, even without a catalog.
+    let sandbox = Sandbox::new();
+    fs::remove_file(sandbox.codex.join("models_cache.json")).unwrap();
+    sandbox.script("codex", "test \"$*\" = 'exec hi'\nexit 37");
+    sandbox.command().args(["exec", "hi"]).assert().code(37);
+    assert!(!sandbox.state.exists());
     assert!(!sandbox.codex.join("config.toml").exists());
 }

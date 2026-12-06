@@ -1,0 +1,25 @@
+{
+  "models": [
+    {
+      "slug": "gpt-6.2-sol",
+      "visibility": "list",
+      "priority": 1,
+      "supported_reasoning_levels": [{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"}],
+      "default_reasoning_level": "low"
+    },
+    {
+      "slug": "gpt-6.2-astra",
+      "visibility": "list",
+      "priority": 2,
+      "supported_reasoning_levels": [{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"}],
+      "default_reasoning_level": "low"
+    },
+    {
+      "slug": "gpt-6-luna",
+      "visibility": "list",
+      "priority": 3,
+      "supported_reasoning_levels": [{"effort":"low"},{"effort":"medium"},{"effort":"high"}],
+      "default_reasoning_level": "medium"
+    }
+  ]
+}

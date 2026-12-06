@@ -1,10 +1,12 @@
 use crate::codex_config;
 use crate::fsutil::{atomic_write, read_or_empty};
+use crate::models::{self, Catalog, Selector, Source};
 use crate::paths::Paths;
 use crate::state::ManagedState;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Profile {
@@ -29,21 +31,21 @@ impl ProfileFile {
             (
                 "balanced".to_owned(),
                 Profile {
-                    model: "gpt-6.2-sol".to_owned(),
+                    model: models::BALANCED_SELECTOR.to_owned(),
                     effort: Some("high".to_owned()),
                 },
             ),
             (
                 "fast".to_owned(),
                 Profile {
-                    model: "gpt-6.2-sol".to_owned(),
+                    model: models::BALANCED_SELECTOR.to_owned(),
                     effort: Some("medium".to_owned()),
                 },
             ),
             (
                 "quality".to_owned(),
                 Profile {
-                    model: "gpt-6.2-astra".to_owned(),
+                    model: models::QUALITY_SELECTOR.to_owned(),
                     effort: Some("xhigh".to_owned()),
                 },
             ),
@@ -162,14 +164,17 @@ fn is_legacy_default(name: &str, profile: &Profile) -> bool {
             "quality",
             "gpt-5.6" | "gpt-5.6-terra" | "gpt-6-luna",
             Some("xhigh")
-        ) | ("balanced", "gpt-5.6" | "gpt-6-luna", Some("medium"))
+        ) | ("quality", "gpt-6.2-astra", Some("xhigh"))
+            | ("balanced", "gpt-5.6" | "gpt-6-luna", Some("medium"))
+            | ("balanced", "gpt-6.2-sol", Some("high"))
             | ("fast", "gpt-5.6-luna", Some("medium"))
             | ("fast", "gpt-6-luna", Some("low"))
+            | ("fast", "gpt-6.2-sol", Some("medium"))
     )
 }
 
 pub fn use_target(paths: &Paths, target: &str, effort: Option<&str>) -> Result<()> {
-    validate_name(target, "model or profile")?;
+    validate_model(target)?;
     if let Some(value) = effort {
         validate_effort(value)?;
     }
@@ -177,10 +182,9 @@ pub fn use_target(paths: &Paths, target: &str, effort: Option<&str>) -> Result<(
     let selected = profiles.profiles.get(target);
     let model = selected.map_or(target, |profile| profile.model.as_str());
     let effort = effort.or_else(|| selected.and_then(|profile| profile.effort.as_deref()));
-    validate_name(model, "model")?;
-    if let Some(value) = effort {
-        validate_effort(value)?;
-    }
+    let resolved = resolve_for_use(paths, model, effort)?;
+    let model = resolved.model.as_str();
+    let effort = resolved.effort.as_deref();
 
     let mut state = ManagedState::load(paths)?;
     let mut doc = codex_config::load(paths)?;
@@ -231,11 +235,19 @@ pub fn reset(paths: &Paths) -> Result<()> {
 
 pub fn list(paths: &Paths) -> Result<()> {
     let profiles = ProfileFile::load(paths)?;
+    let catalog = catalog_for_display(
+        paths,
+        profiles
+            .profiles
+            .values()
+            .any(|profile| Selector::parse(&profile.model).is_some()),
+    );
     for (name, profile) in profiles.profiles {
+        let resolved = resolve_for_display(&profile, catalog.as_ref());
         println!(
             "{name}\t{}\t{}",
-            profile.model,
-            profile.effort.as_deref().unwrap_or("native")
+            resolved.model,
+            resolved.effort.as_deref().unwrap_or("native")
         );
     }
     Ok(())
@@ -247,15 +259,33 @@ pub fn show(paths: &Paths, name: &str) -> Result<()> {
         .profiles
         .get(name)
         .with_context(|| format!("unknown profile '{name}'"))?;
+    let catalog = catalog_for_display(paths, Selector::parse(&profile.model).is_some());
+    let resolved = resolve_for_display(profile, catalog.as_ref());
     println!("name = {name}");
-    println!("model = {}", profile.model);
-    println!("effort = {}", profile.effort.as_deref().unwrap_or("native"));
+    println!("model = {}", resolved.model);
+    println!(
+        "effort = {}",
+        resolved.effort.as_deref().unwrap_or("native")
+    );
+    if Selector::parse(&profile.model).is_some() {
+        println!("selector = {}", profile.model);
+        println!(
+            "requested_effort = {}",
+            profile.effort.as_deref().unwrap_or("native")
+        );
+        println!(
+            "source = {}",
+            catalog
+                .as_ref()
+                .map_or("unresolved", |catalog| catalog.source.as_str())
+        );
+    }
     Ok(())
 }
 
 pub fn add(paths: &Paths, name: &str, model: &str, effort: Option<&str>) -> Result<()> {
     validate_name(name, "profile")?;
-    validate_name(model, "model")?;
+    validate_model(model)?;
     if let Some(value) = effort {
         validate_effort(value)?;
     }
@@ -297,6 +327,106 @@ pub fn reset_profile(paths: &Paths, name: &str) -> Result<()> {
         .insert(name.to_owned(), default);
     profiles.save(paths)?;
     println!("Restored managed default preset '{name}'.");
+    Ok(())
+}
+
+/// Resolve and launch a profile for this invocation only. Config overrides
+/// apply to both interactive and non-interactive Codex commands.
+pub fn run_profile(paths: &Paths, name: &str, args: &[OsString]) -> Result<i32> {
+    let profiles = ProfileFile::load(paths)?;
+    let profile = profiles
+        .profiles
+        .get(name)
+        .with_context(|| format!("unknown profile '{name}'"))?;
+    let resolved = resolve_for_use(paths, &profile.model, profile.effort.as_deref())?;
+    let mut forwarded = vec![
+        OsString::from("-c"),
+        OsString::from(format!(
+            "model={}",
+            toml_edit::Value::from(resolved.model.as_str())
+        )),
+    ];
+    if let Some(effort) = &resolved.effort {
+        forwarded.push("-c".into());
+        forwarded.push(
+            format!(
+                "model_reasoning_effort={}",
+                toml_edit::Value::from(effort.as_str())
+            )
+            .into(),
+        );
+    }
+    forwarded.extend_from_slice(args);
+    crate::launcher::run(paths, &forwarded, None)
+}
+
+fn resolve_for_use(paths: &Paths, model: &str, effort: Option<&str>) -> Result<Profile> {
+    validate_model(model)?;
+    if let Some(effort) = effort {
+        validate_effort(effort)?;
+    }
+    if let Some(selector) = Selector::parse(model) {
+        let catalog = Catalog::load(paths)
+            .context("automatic model selection requires a Codex catalog; try 'codexify models refresh' or choose a model explicitly")?;
+        if catalog.source == Source::Bundled {
+            eprintln!("warning: using the bundled catalog; account availability is unverified");
+        }
+        let resolved = catalog.resolve(selector, effort);
+        if resolved.effort.as_deref() != effort {
+            eprintln!(
+                "warning: requested reasoning effort '{}' unavailable; using '{}'",
+                effort.unwrap_or("native"),
+                resolved.effort.as_deref().unwrap_or("native")
+            );
+        }
+        Ok(Profile {
+            model: resolved.model,
+            effort: resolved.effort,
+        })
+    } else {
+        Ok(Profile {
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+        })
+    }
+}
+
+fn catalog_for_display(paths: &Paths, needed: bool) -> Option<Catalog> {
+    if !needed {
+        return None;
+    }
+    match Catalog::load(paths) {
+        Ok(catalog) => {
+            if catalog.source == Source::Bundled {
+                eprintln!("warning: using the bundled catalog; account availability is unverified");
+            }
+            Some(catalog)
+        }
+        Err(_) => {
+            eprintln!("warning: automatic models unresolved; run 'codexify models refresh'");
+            None
+        }
+    }
+}
+
+fn resolve_for_display(profile: &Profile, catalog: Option<&Catalog>) -> Profile {
+    if let (Some(selector), Some(catalog)) = (Selector::parse(&profile.model), catalog) {
+        let resolved = catalog.resolve(selector, profile.effort.as_deref());
+        Profile {
+            model: resolved.model,
+            effort: resolved.effort,
+        }
+    } else {
+        profile.clone()
+    }
+}
+
+fn validate_model(value: &str) -> Result<()> {
+    if Selector::parse(value).is_none() && !models::valid_slug(value) {
+        bail!(
+            "invalid model or selector '{value}' (automatic selectors: auto:quality, auto:balanced, auto:recommended, auto:family:<name>)"
+        );
+    }
     Ok(())
 }
 
