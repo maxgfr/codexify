@@ -8,7 +8,16 @@ use std::process::{Command, Stdio};
 pub fn run(paths: &Paths, args: &[OsString], one_shot: Option<Mode>) -> Result<i32> {
     maybe_auto_backup(paths);
     let codex = command::find("codex").context("codex was not found in PATH")?;
-    let mode = one_shot.or(caffeine::configured(paths)?);
+    let mode = match one_shot {
+        Some(mode) => Some(mode),
+        None => match caffeine::configured(paths) {
+            Ok(mode) => mode,
+            Err(_) => {
+                eprintln!("warning: could not read caffeine settings; launching Codex normally");
+                None
+            }
+        },
+    };
     let status = match mode {
         Some(mode) => caffeine::run(codex, args, mode)?,
         None => command::run_status(&codex, args)?,

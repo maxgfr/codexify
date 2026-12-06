@@ -29,14 +29,18 @@ pub fn doctor(paths: &Paths) -> Result<i32> {
     );
 
     let doc = codex_config::load(paths).ok();
-    let notify = doc
+    let callback_ok = doc
         .as_ref()
         .and_then(|doc| doc.get("notify"))
-        .and_then(Item::as_array);
-    let callback_ok = notify
-        .and_then(|array| array.get(0))
-        .and_then(|value| value.as_str())
-        .is_none_or(|value| std::path::Path::new(value).is_absolute() && !value.contains('~'));
+        .is_none_or(|item| {
+            item.as_array().is_some_and(|array| {
+                array
+                    .iter()
+                    .map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|args| command_arguments_are_portable(&args))
+            })
+        });
     check(
         "notification callback path is portable",
         callback_ok,
@@ -53,6 +57,14 @@ pub fn doctor(paths: &Paths) -> Result<i32> {
         );
     } else {
         println!("[skip] hook command paths are portable (hooks did not parse)");
+    }
+    if let Some(doc) = doc.as_ref().filter(|doc| doc.get("hooks").is_some()) {
+        let inline = toml::from_str::<Value>(&doc.to_string());
+        check(
+            "inline hook command paths are portable",
+            inline.is_ok_and(|root| hook_commands_are_portable(&root)),
+            &mut failures,
+        );
     }
 
     let caffeine_ok = if cfg!(target_os = "macos") {
@@ -324,26 +336,12 @@ fn script_path_is_portable(script: &str) -> bool {
 fn command_target_is_usable(target: &str) -> bool {
     let path = Path::new(target);
     if path.is_absolute() {
-        !target.contains('~') && is_executable(path)
+        !target.contains('~') && command::is_executable(path)
     } else if target.contains('/') || target.contains('~') {
         false
     } else {
-        command::find(target).is_some_and(|path| is_executable(&path))
+        command::find(target).is_some()
     }
-}
-
-fn is_executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    true
 }
 
 fn check(label: &str, passed: bool, failures: &mut i32) {

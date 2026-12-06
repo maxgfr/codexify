@@ -60,36 +60,36 @@ pub fn status(paths: &Paths) -> Result<()> {
 pub fn run(program: PathBuf, args: &[OsString], mode: Mode) -> Result<ExitStatus> {
     #[cfg(target_os = "macos")]
     {
-        let caffeinate = command::find("caffeinate")
-            .ok_or_else(|| anyhow::anyhow!("caffeinate is not available"))?;
-        let flag = match mode {
-            Mode::System => "-i",
-            Mode::Display => "-d",
-        };
-        Command::new(caffeinate)
-            .arg(flag)
-            .arg(program)
-            .args(args)
-            .status()
-            .map_err(Into::into)
+        if let Some(caffeinate) = command::find("caffeinate") {
+            let flag = match mode {
+                Mode::System => "-i",
+                Mode::Display => "-di",
+            };
+            return Command::new(caffeinate)
+                .arg(flag)
+                .arg(&program)
+                .args(args)
+                .status()
+                .map_err(Into::into);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
         if let Some(inhibit) = command::find("systemd-inhibit") {
             let what = match mode {
                 Mode::System => "sleep",
-                Mode::Display => "idle",
+                Mode::Display => "idle:sleep",
             };
             return Command::new(inhibit)
                 .arg(format!("--what={what}"))
                 .arg("--why=codexify session")
                 .arg("--mode=block")
-                .arg(program)
+                .arg(&program)
                 .args(args)
                 .status()
                 .map_err(Into::into);
         }
-        eprintln!("warning: no supported keep-awake backend; launching Codex normally");
-        command::run_status(&program, args)
     }
+    eprintln!("warning: no supported keep-awake backend; launching Codex normally");
+    command::run_status(&program, args)
 }

@@ -29,9 +29,11 @@ codexify exec "explain this repository"
 codexify --model gpt-6-luna
 codexify --caffeine
 codexify --caffeine=display exec "run the test suite"
+codexify codex doctor
+codexify codex --help
 ```
 
-Unknown options and commands are forwarded unchanged. `--caffeine` is the only launch option consumed by Codexify.
+Unknown options and commands are forwarded unchanged. Only leading `--caffeine[=system|display]` options are consumed by Codexify; later arguments belong to Codex. Use `codexify codex [ARGS...]` to forward every argument literally, including native commands such as `doctor` or `help` that also exist in Codexify.
 
 ## Models and profiles
 
@@ -47,17 +49,18 @@ codexify profile show balanced
 codexify profile add review gpt-6-luna max
 codexify profile use review
 codexify profile remove review
+codexify profile reset balanced # restore automatic defaults
 ```
 
 The editable presets live in `~/.codexify/profiles.toml`:
 
 | Preset | Default model | Effort |
 | --- | --- | --- |
-| `quality` | `gpt-6-luna` | `xhigh` |
-| `balanced` | `gpt-6-luna` | `medium` |
-| `fast` | `gpt-6-luna` | `low` |
+| `quality` | `gpt-6.2-astra` | `xhigh` |
+| `balanced` | `gpt-6.2-sol` | `high` |
+| `fast` | `gpt-6.2-sol` | `medium` |
 
-Accepted efforts are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; each model supports a subset. Model names and availability evolve; edit the file to match your account. The models your Codex account can use are listed in the `/model` picker, and the [official model guide](https://developers.openai.com/api/docs/guides/latest-model) explains the current aliases. `reset` restores the exact pre-Codexify `model` and `model_reasoning_effort` values, including absence.
+Accepted efforts are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; each model supports a subset. The defaults reflect the [current Codex models](https://learn.chatgpt.com/docs/models?surface=cli). Availability depends on your plan and client; use Codex's `/model` picker to check. On the next profile command after an upgrade, unchanged built-in presets automatically follow the shipped defaults (including exact legacy default values from older releases). Saved custom profiles and manually edited presets are not overwritten; `profile add` pins even an identical value. Deleted presets stay deleted. Use `codexify profile reset <quality|balanced|fast>` to restore a shipped preset and re-enable future automatic updates. Only `use` or `profile use` changes Codex’s active model. `reset` restores the exact pre-Codexify `model` and `model_reasoning_effort` values, including absence.
 
 ## Reliable notifications
 
@@ -107,6 +110,8 @@ Backups use a strict allow-list: `AGENTS.md`, `config.toml`, `*.config.toml`, `h
 
 They never include `auth.json`, sessions, history, logs, memories, goals, SQLite databases, caches, Browser/Computer Use data, plugin downloads, or any other unlisted file.
 
+Symbolic links are not followed during backup. Restores refuse to replace or traverse them, and an empty snapshot cannot erase an existing configuration.
+
 ### Private repository
 
 Create a private empty repository, then configure its Git URL:
@@ -136,7 +141,7 @@ codexify backup pull --additive  # show diff, ask, additive restore
 codexify backup import --yes     # non-interactive restore
 ```
 
-Before push, absolute home paths become the escaped portable `$CODEXIFY_HOME$` token and local Codexify callbacks are removed. Literal token text and binary assets round-trip safely; paths are expanded and callbacks reattached after restore. A secret scan blocks push and prints only file, line, and finding type—never the matched value.
+Before push, absolute home paths become the escaped portable `$CODEXIFY_HOME$` token and local Codexify callbacks are removed. Previous user notification settings and unrelated hooks are retained. Literal token text and binary assets round-trip safely; paths are expanded and callbacks reattached after restore. A secret scan blocks push and prints only file, line, and finding type—never the matched value. It is a heuristic, so always review what you back up. Public gists are rejected; a secret gist is unlisted, not encrypted. Prefer a private repository for confidential configuration.
 
 Automation is explicit and bounded:
 
@@ -148,7 +153,7 @@ codexify backup auto off
 codexify backup off
 ```
 
-Backup failures never prevent Codex from launching.
+Backup failures never prevent Codex from launching. Concurrent push/pull operations are serialized on macOS and Linux; an overlapping operation fails promptly instead of altering the shared Git cache. A failed Git push can be retried without changing the snapshot.
 
 ## Project sync with Conforme
 
@@ -171,11 +176,12 @@ codexify config
 codexify --version
 ```
 
-`doctor` also parses `hooks.json` and rejects hook commands whose executable is
-missing or whose interpreter script path is relative to the session working
-directory.
+`doctor` also checks notification callback arguments, `hooks.json` and inline
+TOML hooks. It flags missing executables and interpreter script paths that are
+relative to the session working directory. For Codex's native diagnostics, use
+`codexify codex doctor`.
 
-Codexify owns only `~/.codexify`. Every write to `~/.codex/config.toml` or `~/.codex/hooks.json` is parsed structurally, backed up under `~/.codexify/backups`, written through a same-directory temporary file, synced, and atomically renamed. Comments, ordering, unknown TOML keys, and non-Codexify hooks are preserved.
+Codexify owns only `~/.codexify`. Every write to `~/.codex/config.toml` or `~/.codex/hooks.json` is parsed structurally, backed up under `~/.codexify/backups`, written through a same-directory temporary file, synced, and atomically renamed. Comments, ordering, existing file permissions, unknown TOML keys, and non-Codexify hooks are preserved. Direct writes refuse to replace symbolic links.
 
 ## Uninstall and restore
 
@@ -189,11 +195,13 @@ codexify purge
 brew uninstall codexify
 ```
 
-`purge` detaches notification and backup hooks before deleting `~/.codexify`. Historical `.bak` files inside that directory are removed and cannot be recovered afterward. `codex`, its authentication, sessions, history, and all unrelated configuration remain untouched.
+`purge` restores captured model and notification settings, detaches notification and backup hooks, then deletes `~/.codexify`. Historical `.bak` files inside that directory are removed and cannot be recovered afterward. `codex`, its authentication, sessions, history, and all unrelated configuration remain untouched.
 
 If a write was interrupted or manual recovery is needed, inspect `~/.codexify/backups/` and copy the desired timestamped file back to `~/.codex/`.
 
 ## Development
+
+Rust 1.88 or newer is required.
 
 ```sh
 cargo fmt --all -- --check

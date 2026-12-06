@@ -1,7 +1,7 @@
 use crate::fsutil::{atomic_write, read_or_empty};
 use crate::paths::Paths;
 use crate::state::OriginalToml;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Value};
 
 pub fn load(paths: &Paths) -> Result<DocumentMut> {
@@ -65,4 +65,18 @@ pub fn restore_table_key(
 
 pub fn string_item(value: &str) -> Item {
     Item::Value(Value::from(value))
+}
+
+pub fn replace_value(target: &mut Item, mut value: Item) {
+    if let (Some(old), Some(new)) = (target.as_value(), value.as_value_mut()) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    *target = value;
+}
+
+pub fn ensure_table(doc: &DocumentMut, key: &str) -> Result<()> {
+    if doc.get(key).is_some_and(|item| !item.is_table_like()) {
+        bail!("Codex config: {key} must be a table");
+    }
+    Ok(())
 }

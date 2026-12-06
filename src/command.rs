@@ -6,12 +6,36 @@ use std::process::{Command, ExitStatus, Stdio};
 pub fn find(name: &str) -> Option<std::path::PathBuf> {
     if name.contains(std::path::MAIN_SEPARATOR) {
         let path = std::path::PathBuf::from(name);
-        return path.is_file().then_some(path);
+        return is_executable(&path).then_some(path);
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|entry| entry.join(name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
+        .and_then(|candidate| std::path::absolute(candidate).ok())
+}
+
+pub fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+pub fn is_codexify_binary(program: &str) -> bool {
+    let path = Path::new(program);
+    path.is_absolute()
+        && (path
+            .file_name()
+            .is_some_and(|name| name == "codexify" || name == "codexify.exe")
+            || std::env::current_exe().is_ok_and(|exe| exe == path))
 }
 
 pub fn run_status(program: &Path, args: &[OsString]) -> Result<ExitStatus> {
@@ -27,11 +51,18 @@ pub fn run_checked(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let status = command
-        .status()
+    // Backup transports may be called from a JSON hook. Keep their progress
+    // output out of stdout, and do not echo potentially credential-bearing URLs.
+    let result = command
+        .output()
         .with_context(|| format!("failed to launch {}", program.display()))?;
-    if !status.success() {
-        bail!("{} exited with {}", program.display(), exit_code(status));
+    if !result.status.success() {
+        bail!(
+            "{} {} exited with {}",
+            program.display(),
+            args.first().copied().unwrap_or_default(),
+            exit_code(result.status)
+        );
     }
     Ok(())
 }
@@ -50,10 +81,10 @@ pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<Strin
         .with_context(|| format!("failed to launch {}", program.display()))?;
     if !result.status.success() {
         bail!(
-            "{} exited with {}: {}",
+            "{} {} exited with {}",
             program.display(),
-            exit_code(result.status),
-            String::from_utf8_lossy(&result.stderr).trim()
+            args.first().copied().unwrap_or_default(),
+            exit_code(result.status)
         );
     }
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())

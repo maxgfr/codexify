@@ -71,7 +71,7 @@ fn model_selection_preserves_unknown_toml_and_reset_restores_native_state() {
     let selected = fs::read_to_string(sandbox.codex.join("config.toml")).unwrap();
     assert!(selected.contains("# user comment"));
     assert!(selected.contains("custom_key = \"keep\""));
-    assert!(selected.contains("model = \"gpt-6-luna\""));
+    assert!(selected.contains("model = \"gpt-6.2-astra\""));
     assert!(selected.contains("model_reasoning_effort = \"xhigh\""));
 
     sandbox.command().arg("reset").assert().success();
@@ -624,4 +624,565 @@ fn run_git(cwd: &Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?} failed");
+}
+
+#[test]
+fn current_presets_are_distinct_and_saved_profiles_are_not_overwritten() {
+    // FR-001 Current models are defaults only, not a migration of user profiles.
+    let sandbox = Sandbox::new();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tgpt-6.2-astra\txhigh"))
+        .stdout(predicates::str::contains("balanced\tgpt-6.2-sol\thigh"))
+        .stdout(predicates::str::contains("fast\tgpt-6.2-sol\tmedium"));
+    sandbox
+        .command()
+        .args(["profile", "add", "balanced", "my-model", "high"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["use", "balanced"])
+        .assert()
+        .success();
+    assert!(
+        fs::read_to_string(sandbox.codex.join("config.toml"))
+            .unwrap()
+            .contains("model = \"my-model\"")
+    );
+}
+
+#[test]
+fn native_escape_and_prompt_arguments_are_forwarded_without_reinterpretation() {
+    // FR-003 Native doctor collides with Codexify's own doctor; literal prompts must survive.
+    let sandbox = Sandbox::new();
+    let output = sandbox.temp.path().join("native-args");
+    sandbox.script(
+        "codex",
+        &format!("printf '%s\\n' \"$@\" > '{}'\nexit 23", output.display()),
+    );
+    sandbox
+        .command()
+        .args(["codex", "doctor", "--help"])
+        .assert()
+        .code(23);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "doctor\n--help\n");
+    sandbox
+        .command()
+        .args(["exec", "--", "--caffeine"])
+        .assert()
+        .code(23);
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        "exec\n--\n--caffeine\n"
+    );
+    sandbox
+        .command()
+        .args(["codex", "--caffeine"])
+        .assert()
+        .code(23);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "--caffeine\n");
+}
+
+#[test]
+fn launcher_remains_usable_when_state_or_keep_awake_backend_is_unavailable() {
+    // FR-003 and FR-005 optional integrations may not prevent launching Codex.
+    let sandbox = Sandbox::new();
+    sandbox.script("codex", "exit 23");
+    fs::create_dir_all(&sandbox.state).unwrap();
+    fs::write(sandbox.state.join("state.json"), "not json").unwrap();
+    sandbox
+        .command()
+        .env("PATH", &sandbox.bin)
+        .arg("exec")
+        .assert()
+        .code(23);
+    sandbox
+        .command()
+        .env("PATH", &sandbox.bin)
+        .args(["--caffeine", "exec"])
+        .assert()
+        .code(23)
+        .stderr(predicates::str::contains("no supported keep-awake backend"));
+}
+
+#[test]
+fn disabling_unused_integrations_does_not_touch_config() {
+    // FR-001 and FR-002 disabling an unmanaged feature is a genuine no-op.
+    let sandbox = Sandbox::new();
+    sandbox.command().arg("reset").assert().success();
+    sandbox.command().args(["notify", "off"]).assert().success();
+    assert!(!sandbox.codex.join("config.toml").exists());
+    let original = "# Keep this table\n[tui]\n";
+    fs::write(sandbox.codex.join("config.toml"), original).unwrap();
+    sandbox.command().args(["notify", "off"]).assert().success();
+    assert_eq!(
+        fs::read_to_string(sandbox.codex.join("config.toml")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn managed_config_comments_survive_enable_and_restore() {
+    // FR-001 and FR-002 keep comments on changed values and notification events.
+    let sandbox = Sandbox::new();
+    let original = "# User config\nmodel = \"original\" # model comment\n\n[tui]\nnotifications = [\n    \"custom-event\", # event comment\n] # notifications comment\n";
+    let path = sandbox.codex.join("config.toml");
+    fs::write(&path, original).unwrap();
+    sandbox
+        .command()
+        .args(["use", "quality"])
+        .assert()
+        .success();
+    sandbox.command().args(["notify", "on"]).assert().success();
+    let enabled = fs::read_to_string(&path).unwrap();
+    for comment in [
+        "# model comment",
+        "# event comment",
+        "# notifications comment",
+    ] {
+        assert!(enabled.contains(comment));
+    }
+    sandbox.command().args(["notify", "off"]).assert().success();
+    sandbox.command().arg("reset").assert().success();
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+fn purge_restores_model_and_only_removes_owned_handlers() {
+    // FR-001, FR-002, FR-006: ownership requires command AND status, even on purge.
+    let sandbox = Sandbox::new();
+    let original_config = "model = \"native-model\"\n";
+    let original_hooks = serde_json::json!({"hooks": {
+        "PermissionRequest": [
+            {"hooks": [{"type": "command", "command": "/bin/true", "statusMessage": "Codexify Action Required notification"}]},
+            {"matcher": "custom", "hooks": []}
+        ],
+        "Stop": [
+            {"hooks": [{"type": "command", "command": "/bin/true", "statusMessage": "Codexify config backup"}]},
+            {"hooks": [{"type": "command", "command": "/opt/bin/codexify backup push --quiet --timeout 5", "statusMessage": "User hook"}]}
+        ]
+    }});
+    fs::write(sandbox.codex.join("config.toml"), original_config).unwrap();
+    fs::write(
+        sandbox.codex.join("hooks.json"),
+        serde_json::to_vec(&original_hooks).unwrap(),
+    )
+    .unwrap();
+    sandbox
+        .command()
+        .args(["use", "quality"])
+        .assert()
+        .success();
+    sandbox.command().args(["notify", "on"]).assert().success();
+    sandbox
+        .command()
+        .args(["backup", "init", "repo", "unused"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["backup", "hooks", "on"])
+        .assert()
+        .success();
+
+    // Simulate a stale backup hook whose state flag was not recorded.
+    let state_path = sandbox.state.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["backup_hooks"] = false.into();
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    sandbox.command().arg("purge").assert().success();
+    assert_eq!(
+        fs::read_to_string(sandbox.codex.join("config.toml")).unwrap(),
+        original_config
+    );
+    let restored: Value =
+        serde_json::from_slice(&fs::read(sandbox.codex.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(restored, original_hooks);
+    assert!(!sandbox.state.exists());
+}
+
+#[test]
+fn doctor_checks_notification_script_and_inline_hooks_without_writing() {
+    // FR-006 diagnostics cover both callback arguments and inline TOML hooks.
+    let sandbox = Sandbox::new();
+    sandbox.script("codex", "exit 0");
+    sandbox.script("conforme", "exit 0");
+    let original = "notify = [\"/bin/sh\", \"relative-script.sh\"]\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"/bin/sh relative-hook.sh\"\n";
+    let config = sandbox.codex.join("config.toml");
+    fs::write(&config, original).unwrap();
+    sandbox
+        .command()
+        .arg("doctor")
+        .assert()
+        .failure()
+        .stdout(predicates::str::contains(
+            "[fail] notification callback path is portable",
+        ))
+        .stdout(predicates::str::contains(
+            "[fail] inline hook command paths are portable",
+        ));
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+    assert!(!sandbox.state.exists());
+}
+
+#[test]
+fn backup_exports_user_callbacks_and_confines_local_managed_hooks() {
+    // FR-006 local hooks are stripped from the portable snapshot, not user hooks.
+    let sandbox = Sandbox::new();
+    let original_config = "notify = [\"/bin/true\"]\n[tui]\nnotifications = [\"custom-event\"]\n";
+    let original_hooks = serde_json::json!({"hooks": {
+        "PermissionRequest": [{"hooks": [{"type": "command", "command": "/bin/true", "statusMessage": "Codexify Action Required notification"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "/opt/bin/codexify --version", "statusMessage": "Custom user hook"}]}]
+    }});
+    fs::write(sandbox.codex.join("config.toml"), original_config).unwrap();
+    fs::write(
+        sandbox.codex.join("hooks.json"),
+        serde_json::to_vec(&original_hooks).unwrap(),
+    )
+    .unwrap();
+    sandbox.command().args(["notify", "on"]).assert().success();
+    sandbox
+        .command()
+        .args(["backup", "init", "repo", "unused"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["backup", "hooks", "on"])
+        .assert()
+        .success();
+    let snapshot = sandbox.temp.path().join("snapshot");
+    let paths = codexify::paths::Paths {
+        home: sandbox.temp.path().to_path_buf(),
+        codex: sandbox.codex.clone(),
+        state: sandbox.state.clone(),
+    };
+    codexify::backup::collect_snapshot(&paths, &snapshot).unwrap();
+    assert_eq!(
+        fs::read_to_string(snapshot.join("config.toml")).unwrap(),
+        original_config
+    );
+    let exported: Value =
+        serde_json::from_slice(&fs::read(snapshot.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(exported, original_hooks);
+    assert!(
+        fs::read_to_string(sandbox.codex.join("config.toml"))
+            .unwrap()
+            .contains("notify")
+    );
+}
+
+#[test]
+fn missing_remote_push_can_be_retried_without_a_new_commit() {
+    // FR-006 a transport failure must not leave a forever-unpublished snapshot.
+    let sandbox = Sandbox::new();
+    let remote = sandbox.temp.path().join("retry.git");
+    run_git(
+        sandbox.temp.path(),
+        &["init", "--bare", remote.to_str().unwrap()],
+    );
+    let real_git = codexify::command::find("git").unwrap();
+    let fail = sandbox.temp.path().join("fail-push");
+    fs::write(&fail, "").unwrap();
+    sandbox.script(
+        "git",
+        &format!(
+            "if [ \"$1\" = push ] && [ -f '{}' ]; then exit 1; fi\nexec '{}' \"$@\"",
+            fail.display(),
+            real_git.display()
+        ),
+    );
+    fs::write(sandbox.codex.join("config.toml"), "model = \"base\"\n").unwrap();
+    sandbox
+        .command()
+        .args(["backup", "init", "repo", remote.to_str().unwrap()])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(["backup", "push"])
+        .assert()
+        .failure();
+    fs::remove_file(fail).unwrap();
+    sandbox
+        .command()
+        .args(["backup", "push", "--quiet"])
+        .assert()
+        .success()
+        .stdout("");
+    fs::write(sandbox.codex.join("config.toml"), "model = \"changed\"\n").unwrap();
+    sandbox
+        .command()
+        .args(["backup", "pull", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(sandbox.codex.join("config.toml")).unwrap(),
+        "model = \"base\"\n"
+    );
+}
+
+#[test]
+fn gist_creation_uses_current_gh_and_round_trips_a_secret_snapshot() {
+    // FR-006 gist creation, push/pull and privacy guard, isolated from GitHub.
+    let sandbox = Sandbox::new();
+    let response = sandbox.temp.path().join("gist-response.json");
+    let request = sandbox.temp.path().join("gist-request.json");
+    sandbox.script(
+        "gh",
+        &format!(
+            r#"
+if [ "$1" = gist ]; then
+    test "$2" = create
+    test "$3" = --desc
+    test "$(basename "$5")" = codexify-manifest.json
+    test "$(cat "$5")" = '{{}}'
+    printf 'https://gist.github.com/test/abc123\n'
+elif [ "$2" = --method ]; then
+    test "$3" = PATCH
+    cat > '{}'
+else
+    cat '{}'
+fi
+"#,
+            request.display(),
+            response.display()
+        ),
+    );
+    let mut root = serde_json::json!({"public": false, "files": {"codexify-manifest.json": {"content": "{}"}}});
+    fs::write(&response, serde_json::to_vec(&root).unwrap()).unwrap();
+    fs::write(sandbox.codex.join("config.toml"), "model = \"base\"\n").unwrap();
+    fs::create_dir(sandbox.codex.join("skills")).unwrap();
+    fs::write(sandbox.codex.join("skills/data.bin"), [0xff, 0x00, 0x80]).unwrap();
+    sandbox
+        .command()
+        .args(["backup", "init", "gist", "new"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["backup", "pull", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no allow-listed files"));
+    assert_eq!(
+        fs::read_to_string(sandbox.codex.join("config.toml")).unwrap(),
+        "model = \"base\"\n"
+    );
+    sandbox
+        .command()
+        .args(["backup", "push"])
+        .assert()
+        .success();
+    let pushed: Value = serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
+    root["files"] = pushed["files"].clone();
+    fs::write(&response, serde_json::to_vec(&root).unwrap()).unwrap();
+    fs::write(sandbox.codex.join("config.toml"), "model = \"changed\"\n").unwrap();
+    fs::remove_file(sandbox.codex.join("skills/data.bin")).unwrap();
+    sandbox
+        .command()
+        .args(["backup", "pull", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(sandbox.codex.join("config.toml")).unwrap(),
+        "model = \"base\"\n"
+    );
+    assert_eq!(
+        fs::read(sandbox.codex.join("skills/data.bin")).unwrap(),
+        [0xff, 0x00, 0x80]
+    );
+    root["public"] = true.into();
+    fs::write(&response, serde_json::to_vec(&root).unwrap()).unwrap();
+    fs::remove_file(&request).unwrap();
+    sandbox
+        .command()
+        .args(["backup", "push"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("secret gist"));
+    assert!(!request.exists());
+}
+
+#[test]
+fn writes_preserve_file_permissions_and_keep_backups_private() {
+    // FR-001 structured edits preserve existing permissions and private recovery copies.
+    let sandbox = Sandbox::new();
+    let path = sandbox.codex.join("config.toml");
+    fs::write(&path, "model = \"original\"\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    sandbox
+        .command()
+        .args(["use", "quality"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    for entry in fs::read_dir(sandbox.state.join("backups")).unwrap() {
+        assert_eq!(
+            entry.unwrap().metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+}
+
+#[test]
+fn backup_does_not_follow_symbolic_links() {
+    // FR-006 keep the backup scope limited to regular allow-listed files.
+    let sandbox = Sandbox::new();
+    let shared = sandbox.temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("not-in-scope.md"), "outside the allow-list").unwrap();
+    std::os::unix::fs::symlink(&shared, sandbox.codex.join("skills")).unwrap();
+    fs::write(sandbox.codex.join("AGENTS.md"), "# In scope").unwrap();
+    assert_eq!(
+        codexify::backup::allowed_files(&sandbox.codex).unwrap(),
+        [PathBuf::from("AGENTS.md")]
+    );
+}
+
+#[test]
+fn legacy_default_profiles_upgrade_automatically_without_touching_native_model() {
+    // FR-001 upgrades migrate only recognized shipped presets, not custom values.
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(&sandbox.state).unwrap();
+    let profiles = sandbox.state.join("profiles.toml");
+    fs::write(
+        &profiles,
+        r#"# Keep my profile file
+[profiles.quality]
+model = "gpt-6-luna" # old default
+effort = "xhigh"
+
+[profiles.balanced]
+model = "gpt-5.6"
+effort = "medium"
+
+[profiles.fast]
+model = "my-fast-model" # customized
+effort = "low"
+
+[profiles.custom]
+model = "my-custom-model"
+effort = "high"
+"#,
+    )
+    .unwrap();
+    let config = sandbox.codex.join("config.toml");
+    fs::write(&config, "model = \"native\"\n").unwrap();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tgpt-6.2-astra\txhigh"))
+        .stdout(predicates::str::contains("balanced\tgpt-6.2-sol\thigh"))
+        .stdout(predicates::str::contains("fast\tmy-fast-model\tlow"))
+        .stdout(predicates::str::contains("custom\tmy-custom-model\thigh"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "model = \"native\"\n");
+    let after = fs::read_to_string(&profiles).unwrap();
+    assert!(after.contains("# Keep my profile file"));
+    assert!(after.contains("# old default"));
+    assert!(after.contains("# customized"));
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&profiles).unwrap(),
+        after,
+        "migration must be idempotent"
+    );
+    sandbox
+        .command()
+        .args(["profile", "use", "balanced"])
+        .assert()
+        .success();
+    let active = fs::read_to_string(&config).unwrap();
+    assert!(active.contains("model = \"gpt-6.2-sol\""));
+    assert!(active.contains("model_reasoning_effort = \"high\""));
+}
+
+#[test]
+fn builtin_profile_tracking_survives_future_releases_and_respects_user_edits() {
+    // FR-001 baseline metadata makes future upgrades automatic and preserves edits.
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(&sandbox.state).unwrap();
+    let profiles = sandbox.state.join("profiles.toml");
+    fs::write(
+        &profiles,
+        r#"[profiles]
+quality = { model = "previous-quality", effort = "xhigh" }
+balanced = { model = "manually-edited", effort = "low" }
+
+[managed_defaults]
+quality = { model = "previous-quality", effort = "xhigh" }
+balanced = { model = "previous-balanced", effort = "medium" }
+fast = { model = "previous-fast", effort = "low" }
+"#,
+    )
+    .unwrap();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("quality\tgpt-6.2-astra\txhigh"))
+        .stdout(predicates::str::contains("balanced\tmanually-edited\tlow"))
+        .stdout(predicates::str::contains("fast").not());
+    let data: toml::Value = toml::from_str(&fs::read_to_string(&profiles).unwrap()).unwrap();
+    assert!(data["managed_defaults"].get("quality").is_some());
+    assert!(data["managed_defaults"].get("balanced").is_none());
+    assert!(data["managed_defaults"].get("fast").is_none());
+    // An explicit add pins a preset even if it currently matches the shipped value.
+    sandbox
+        .command()
+        .args(["profile", "add", "quality", "gpt-6.2-astra", "xhigh"])
+        .assert()
+        .success();
+    let data: toml::Value = toml::from_str(&fs::read_to_string(&profiles).unwrap()).unwrap();
+    assert!(data["managed_defaults"].get("quality").is_none());
+    sandbox
+        .command()
+        .args(["profile", "reset", "balanced"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["profile", "reset", "fast"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("balanced\tgpt-6.2-sol\thigh"))
+        .stdout(predicates::str::contains("fast\tgpt-6.2-sol\tmedium"));
+    let data: toml::Value = toml::from_str(&fs::read_to_string(&profiles).unwrap()).unwrap();
+    assert!(data["managed_defaults"].get("balanced").is_some());
+    assert!(data["managed_defaults"].get("fast").is_some());
+    sandbox
+        .command()
+        .args(["profile", "remove", "fast"])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args(["profile", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("fast").not());
+    assert!(!sandbox.codex.join("config.toml").exists());
 }

@@ -1,5 +1,6 @@
 use crate::command;
 use crate::fsutil::{atomic_write, read_or_empty};
+use crate::hooks;
 use crate::notify;
 use crate::paths::Paths;
 use crate::state::ManagedState;
@@ -16,6 +17,7 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 const BACKUP_HOOK_STATUS: &str = "Codexify config backup";
+const BACKUP_HOOK_ARGS: &[&str] = &["backup", "push", "--quiet", "--timeout", "5"];
 const HOME_TOKEN: &[u8] = b"$CODEXIFY_HOME$";
 const ESCAPE_TOKEN: &[u8] = b"$CODEXIFY_ESCAPE$";
 
@@ -45,13 +47,49 @@ fn default_mode() -> RestoreMode {
     RestoreMode::Mirror
 }
 
+struct BackupLock {
+    _file: fs::File,
+}
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // Release explicitly, even if a freshly forked child still holds
+            // an inherited descriptor until exec closes it.
+            unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+fn backup_lock(paths: &Paths) -> Result<BackupLock> {
+    fs::create_dir_all(&paths.state)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.state.join("backup.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // An advisory lock is released even if a bounded backup is killed.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("could not acquire backup lock (another backup may be running)");
+        }
+    }
+    Ok(BackupLock { _file: file })
+}
+
 impl BackupConfig {
     pub fn load(paths: &Paths) -> Result<Self> {
         let raw = read_or_empty(&paths.backup_config())?;
         if raw.trim().is_empty() {
             bail!("backup is not configured; run 'codexify backup init repo|gist TARGET'");
         }
-        toml::from_str(&raw).context("failed to parse backup.toml")
+        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("failed to parse backup.toml"))
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
@@ -87,7 +125,7 @@ pub fn init(paths: &Paths, backend: &str, target: &str, additive: bool) -> Resul
         },
     };
     config.save(paths)?;
-    println!("Backup configured for {}.", config.target);
+    println!("Backup configured ({}).", backend_name(&config.backend));
     Ok(())
 }
 
@@ -96,7 +134,7 @@ pub fn status(paths: &Paths) -> Result<()> {
     match BackupConfig::load(paths) {
         Ok(config) => {
             println!("backend = {:?}", config.backend);
-            println!("target = {}", config.target);
+            println!("target = {}", target_label(&config.target));
             println!("mode = {:?}", config.mode);
         }
         Err(_) => println!("not configured"),
@@ -104,6 +142,25 @@ pub fn status(paths: &Paths) -> Result<()> {
     println!("auto = {}", state.backup_auto);
     println!("hooks = {}", state.backup_hooks);
     Ok(())
+}
+
+fn backend_name(backend: &Backend) -> &'static str {
+    match backend {
+        Backend::Repo => "repo",
+        Backend::Gist => "gist",
+    }
+}
+
+fn target_label(target: &str) -> String {
+    // Do not print userinfo or query credentials from an HTTP(S) Git URL.
+    if let Some((scheme, rest)) = target.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let authority = authority.rsplit('@').next().unwrap_or_default();
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        format!("{scheme}://{authority}/{path}")
+    } else {
+        target.to_owned()
+    }
 }
 
 pub fn set_auto(paths: &Paths, enabled: bool) -> Result<()> {
@@ -150,9 +207,13 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
         arm_timeout(seconds)?;
     }
     let config = BackupConfig::load(paths)?;
+    let _lock = backup_lock(paths)?;
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
     collect_snapshot(paths, &snapshot)?;
+    if allowed_files(&snapshot)?.is_empty() {
+        bail!("no allow-listed files to back up; remote data was not changed");
+    }
     let findings = scan_secrets(&snapshot)?;
     if !findings.is_empty() {
         for finding in findings {
@@ -177,6 +238,7 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
 
 pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
     let mut config = BackupConfig::load(paths)?;
+    let _lock = backup_lock(paths)?;
     if additive_override {
         config.mode = RestoreMode::Additive;
     }
@@ -214,12 +276,12 @@ pub fn collect_snapshot(paths: &Paths, target: &Path) -> Result<()> {
 
 fn portable_config(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
     let raw = String::from_utf8(bytes.to_vec()).context("config.toml is not UTF-8")?;
-    let mut doc = raw.parse::<toml_edit::DocumentMut>()?;
-    if doc
-        .get("notify")
-        .is_some_and(|item| item.to_string().contains("codexify"))
-    {
-        doc.remove("notify");
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("invalid config.toml; backup aborted"))?;
+    if doc.get("notify").is_some_and(notify::is_owned_callback) {
+        let mut state = ManagedState::load(paths)?;
+        notify::restore_config(&mut doc, &mut state)?;
     }
     Ok(encode_portable(
         doc.to_string().as_bytes(),
@@ -228,7 +290,8 @@ fn portable_config(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn portable_hooks(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(bytes)?;
+    let mut value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("invalid hooks.json; backup aborted"))?;
     strip_codexify_handlers(&mut value);
     let mut result = serde_json::to_vec_pretty(&value)?;
     result.push(b'\n');
@@ -241,7 +304,11 @@ fn portable_hooks(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
 pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut result = BTreeSet::new();
     for name in ["AGENTS.md", "config.toml", "hooks.json"] {
-        if root.join(name).is_file() {
+        if root
+            .join(name)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+        {
             result.insert(PathBuf::from(name));
         }
     }
@@ -256,7 +323,7 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
     }
     for directory in ["hooks", "rules", "skills"] {
         let base = root.join(directory);
-        if !base.is_dir() {
+        if !base.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         for entry in WalkDir::new(&base).follow_links(false) {
@@ -287,7 +354,7 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
         ),
         (
             Regex::new(
-                r#"(?i)(api[_-]?key|token|secret|password)\s*[=:]\s*['\"]?[A-Za-z0-9_./+=-]{16,}"#,
+                r#"(?i)(api[_-]?key|token|secret|password)['"]?\s*[=:]\s*['"]?[A-Za-z0-9_./+=-]{16,}"#,
             )?,
             "credential assignment",
         ),
@@ -298,9 +365,8 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
+        let bytes = fs::read(entry.path())?;
+        let text = String::from_utf8_lossy(&bytes);
         for (index, line) in text.lines().enumerate() {
             for (regex, kind) in &patterns {
                 if regex.is_match(line) {
@@ -317,7 +383,7 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
 }
 
 fn push_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
-    let work = prepare_repo(paths, &config.target)?;
+    let work = prepare_repo(paths, &config.target, true)?;
     let destination = work.join("codex");
     if destination.exists() {
         fs::remove_dir_all(&destination)?;
@@ -329,34 +395,65 @@ fn push_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
         .args(["diff", "--cached", "--quiet"])
         .current_dir(&work)
         .status()?;
-    if changes.success() {
-        return Ok(());
+    match changes.code() {
+        Some(0) => {}
+        Some(1) => command::run_checked(
+            &git,
+            &["commit", "-m", "chore: update Codex backup"],
+            Some(&work),
+        )?,
+        _ => bail!("git diff failed"),
     }
-    command::run_checked(
-        &git,
-        &["commit", "-m", "chore: update Codex backup"],
-        Some(&work),
-    )?;
+    // A previous bounded or failed push may already have committed the snapshot.
+    // Always retry publishing the committed HEAD, even when the index is clean.
     command::run_checked(&git, &["push", "origin", "HEAD"], Some(&work))
 }
 
 fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
-    let work = prepare_repo(paths, &config.target)?;
+    let work = prepare_repo(paths, &config.target, false)?;
     let source = work.join("codex");
-    if !source.is_dir() {
+    if !source
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
         bail!("remote repository does not contain a codex/ snapshot");
     }
     copy_tree(&source, snapshot)
 }
 
-fn prepare_repo(paths: &Paths, target: &str) -> Result<PathBuf> {
+fn prepare_repo(paths: &Paths, target: &str, for_push: bool) -> Result<PathBuf> {
     let work = paths.state.join("backup-repo");
     let git = command::find("git").context("git was not found in PATH")?;
     if work.join(".git").is_dir() {
         let remote = command::output(&git, &["remote", "get-url", "origin"], Some(&work))?;
         if remote == target {
-            command::run_checked(&git, &["fetch", "origin"], Some(&work))?;
-            command::run_checked(&git, &["pull", "--ff-only"], Some(&work))?;
+            command::run_checked(&git, &["fetch", "--prune", "origin"], Some(&work))?;
+            let branch = command::output(&git, &["symbolic-ref", "--short", "HEAD"], Some(&work))?;
+            let remote_ref = format!("refs/remotes/origin/{branch}");
+            let remote_exists = Command::new(&git)
+                .args(["show-ref", "--verify", "--quiet", &remote_ref])
+                .current_dir(&work)
+                .status()?
+                .success();
+            if remote_exists {
+                command::run_checked(&git, &["merge", "--ff-only", &remote_ref], Some(&work))?;
+                if !for_push {
+                    let local = command::output(&git, &["rev-parse", "HEAD"], Some(&work))?;
+                    let remote = command::output(&git, &["rev-parse", &remote_ref], Some(&work))?;
+                    if local != remote {
+                        bail!("local backup cache has unpushed commits; push before restoring");
+                    }
+                }
+            } else {
+                let remote_refs = command::output(
+                    &git,
+                    &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+                    Some(&work),
+                )?;
+                if !for_push || !remote_refs.is_empty() {
+                    bail!("remote backup branch is missing; cannot safely synchronize the cache");
+                }
+            }
             return Ok(work);
         }
         fs::remove_dir_all(&work)?;
@@ -365,7 +462,7 @@ fn prepare_repo(paths: &Paths, target: &str) -> Result<PathBuf> {
         fs::create_dir_all(parent)?;
     }
     let work_string = work.to_string_lossy().into_owned();
-    command::run_checked(&git, &["clone", target, &work_string], None)?;
+    command::run_checked(&git, &["clone", "--", target, &work_string], None)?;
     Ok(work)
 }
 
@@ -396,11 +493,12 @@ fn push_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
     );
     let existing = command::output(&gh, &["api", &format!("gists/{}", config.target)], None)?;
     let existing: Value = serde_json::from_str(&existing)?;
-    if let Some(old_manifest) = existing
-        .pointer("/files/codexify-manifest.json/content")
-        .and_then(Value::as_str)
-        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
-    {
+    if existing.get("public").and_then(Value::as_bool) != Some(false) {
+        bail!("backup requires a secret gist");
+    }
+    if let Some(manifest_file) = existing.pointer("/files/codexify-manifest.json") {
+        let old_manifest: BTreeMap<String, String> =
+            serde_json::from_str(&gist_file_content(manifest_file)?)?;
         for old_name in old_manifest.keys() {
             if !files.contains_key(old_name) {
                 files.insert(old_name.clone(), Value::Null);
@@ -424,12 +522,11 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
         .get("files")
         .and_then(Value::as_object)
         .context("gist has no files")?;
-    let manifest_raw = files
+    let manifest_file = files
         .get("codexify-manifest.json")
-        .and_then(|file| file.get("content"))
-        .and_then(Value::as_str)
         .context("gist does not contain codexify-manifest.json")?;
-    let manifest: BTreeMap<String, String> = serde_json::from_str(manifest_raw)?;
+    let manifest: BTreeMap<String, String> =
+        serde_json::from_str(&gist_file_content(manifest_file)?)?;
     for (flat, relative) in manifest {
         let safe = safe_relative(&relative)?;
         let file = files
@@ -447,23 +544,17 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
 
 fn create_secret_gist() -> Result<String> {
     let gh = command::find("gh").context("gh was not found in PATH")?;
-    let mut placeholder = tempfile::NamedTempFile::new()?;
-    placeholder.write_all(b"{}\n")?;
+    let temp = tempfile::tempdir()?;
+    let placeholder = temp.path().join("codexify-manifest.json");
+    fs::write(&placeholder, "{}\n")?;
     let output = Command::new(gh)
-        .args([
-            "gist",
-            "create",
-            "--secret",
-            "--desc",
-            "Codex config backup",
-        ])
-        .arg(placeholder.path())
+        .args(["gist", "create", "--desc", "Codex config backup"])
+        .arg(&placeholder)
         .output()?;
     if !output.status.success() {
         bail!(
-            "gh gist create exited with {}: {}",
-            command::exit_code(output.status),
-            String::from_utf8_lossy(&output.stderr).trim()
+            "gh gist create exited with {}",
+            command::exit_code(output.status)
         );
     }
     let url = String::from_utf8_lossy(&output.stdout);
@@ -504,6 +595,7 @@ fn gh_api_input(gh: &Path, args: &[&str], body: &Value) -> Result<()> {
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()?;
     child
         .stdin
@@ -519,11 +611,25 @@ fn gh_api_input(gh: &Path, args: &[&str], body: &Value) -> Result<()> {
 
 fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
     let remote: BTreeSet<_> = allowed_files(snapshot)?.into_iter().collect();
+    if remote.is_empty() {
+        bail!("backup has no allow-listed files; local data was not changed");
+    }
     let local: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
     let mut changes = Vec::new();
     for path in &remote {
+        ensure_restore_target(&paths.codex, path)?;
         let source = fs::read(snapshot.join(path))?;
         let portable = decode_portable(&source, paths.home.to_string_lossy().as_bytes());
+        if path == Path::new("config.toml") || path.to_string_lossy().ends_with(".config.toml") {
+            let raw = std::str::from_utf8(&portable).context("backup config is not UTF-8")?;
+            if raw.parse::<toml_edit::DocumentMut>().is_err() {
+                bail!("backup contains invalid TOML: {}", path.display());
+            }
+        } else if path == Path::new("hooks.json")
+            && !serde_json::from_slice::<Value>(&portable).is_ok_and(|root| root.is_object())
+        {
+            bail!("backup contains invalid hooks.json");
+        }
         let current = fs::read(paths.codex.join(path)).ok();
         if current.as_deref() != Some(&portable) {
             changes.push(format!(
@@ -669,12 +775,12 @@ fn hex_encode(input: &[u8]) -> String {
 }
 
 fn hex_decode(input: &str) -> Result<Vec<u8>> {
-    if input.len() % 2 != 0 {
+    let (pairs, remainder) = input.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         bail!("invalid hex-encoded gist content");
     }
-    input
-        .as_bytes()
-        .chunks_exact(2)
+    pairs
+        .iter()
         .map(|pair| {
             let high = (pair[0] as char)
                 .to_digit(16)
@@ -717,7 +823,8 @@ fn arm_timeout(seconds: u64) -> Result<()> {
 
 fn safe_relative(value: &str) -> Result<PathBuf> {
     let path = PathBuf::from(value);
-    if path.is_absolute()
+    if value.is_empty()
+        || path.is_absolute()
         || path
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
@@ -727,31 +834,44 @@ fn safe_relative(value: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn strip_codexify_handlers(root: &mut Value) {
-    let Some(events) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return;
-    };
-    for groups in events.values_mut().filter_map(Value::as_array_mut) {
-        for group in groups.iter_mut() {
-            if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-                handlers.retain(|handler| {
-                    !handler
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|command| command.contains("codexify "))
-                });
+fn ensure_restore_target(root: &Path, relative: &Path) -> Result<()> {
+    let mut target = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        target.push(component);
+        match target.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => {
+                bail!(
+                    "restore would replace or traverse a symbolic link: {}",
+                    relative.display()
+                );
             }
+            Ok(metadata)
+                if (components.peek().is_some() && !metadata.is_dir())
+                    || (components.peek().is_none() && !metadata.is_file()) =>
+            {
+                bail!(
+                    "restore target has an incompatible file type: {}",
+                    relative.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        groups.retain(|group| {
-            group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|handlers| !handlers.is_empty())
-        });
     }
+    Ok(())
+}
+
+fn strip_codexify_handlers(root: &mut Value) {
+    notify::remove_owned_from_json(root);
+    remove_backup_handler(root);
 }
 
 fn install_backup_hook(paths: &Paths, executable: &Path) -> Result<()> {
+    if !executable.is_absolute() || executable.to_string_lossy().contains('~') {
+        bail!("Codexify backup callbacks require an absolute binary path without a tilde");
+    }
     let raw = read_or_empty(&paths.hooks())?;
     let mut root: Value = if raw.trim().is_empty() {
         json!({"hooks": {}})
@@ -791,30 +911,14 @@ fn remove_backup_hook(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     let mut root: Value = serde_json::from_str(&raw)?;
-    remove_backup_handler(&mut root);
-    write_hooks(paths, &root)
+    if remove_backup_handler(&mut root) {
+        write_hooks(paths, &root)?;
+    }
+    Ok(())
 }
 
-fn remove_backup_handler(root: &mut Value) {
-    let Some(groups) = root
-        .pointer_mut("/hooks/Stop")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    for group in groups.iter_mut() {
-        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            handlers.retain(|handler| {
-                handler.get("statusMessage").and_then(Value::as_str) != Some(BACKUP_HOOK_STATUS)
-            });
-        }
-    }
-    groups.retain(|group| {
-        group
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_none_or(|handlers| !handlers.is_empty())
-    });
+fn remove_backup_handler(root: &mut Value) -> bool {
+    hooks::remove_owned(root, "Stop", BACKUP_HOOK_STATUS, BACKUP_HOOK_ARGS)
 }
 
 fn write_hooks(paths: &Paths, root: &Value) -> Result<()> {
@@ -866,18 +970,44 @@ mod tests {
 
     #[test]
     fn secret_scan_reports_location_and_type() {
+        // FR-006 detection must not silently skip non-UTF-8 assets.
         let temp = tempfile::tempdir().unwrap();
         fs::write(
             temp.path().join("config.toml"),
             "token = \"ghp_abcdefghijklmnopqrstuvwxyz123456\"\n",
         )
         .unwrap();
+        let mut data = b"\xff\x00\n".to_vec();
+        data.extend_from_slice(b"token = \"fake-test-token-value123\"\n");
+        fs::write(temp.path().join("asset.bin"), data).unwrap();
         let findings = scan_secrets(temp.path()).unwrap();
         assert!(
             findings
                 .iter()
                 .any(|finding| finding.line == 1 && finding.kind == "GitHub token")
         );
+        assert!(findings.iter().any(|finding| {
+            finding.file == std::path::Path::new("asset.bin")
+                && finding.line == 2
+                && finding.kind == "credential assignment"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_backups_do_not_share_the_worktree() {
+        // FR-006 launch-time and Stop-hook backups must not race each other.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = crate::paths::Paths {
+            home: root.to_path_buf(),
+            codex: root.join("codex"),
+            state: root.join("state"),
+        };
+        let lock = super::backup_lock(&paths).unwrap();
+        assert!(super::backup_lock(&paths).is_err());
+        drop(lock);
+        assert!(super::backup_lock(&paths).is_ok());
     }
 
     #[test]

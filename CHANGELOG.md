@@ -1,3 +1,36 @@
+## Unreleased
+
+### Added
+
+- Explicit `codexify codex [ARGS...]` delegation for native commands including
+  `codex doctor`.
+- Diagnostics for notification callback arguments and inline TOML hooks.
+
+### Changed
+
+- Default quality uses GPT-6.2 Astra (xhigh), balanced uses GPT-6.2 Sol
+  (high), and fast uses GPT-6.2 Sol (medium). Unchanged built-in presets
+  automatically migrate on the next profile command while custom profiles
+  are preserved. `profile reset <preset>` restores automatic management.
+- Refresh locked dependencies, remove the unmaintained `chrono` dependency,
+  and declare the actual Rust 1.88 minimum.
+- Refresh GitHub Actions and test the minimum Rust version in CI.
+- Interpret `--caffeine` only as a leading wrapper option; preserve literal
+  occurrences in forwarded arguments.
+
+### Fixed
+
+- Preserve TOML comments, previous notification callbacks, existing file
+  permissions, and unrelated hook handlers during edits and backup.
+- Restore model settings on purge and detach stale owned hooks.
+- Fall back to normal Codex launches when state or the keep-awake backend is
+  unavailable.
+- Fix secret gist creation and reject public gist uploads.
+- Prevent overlapping backups, retry interrupted Git pushes, and avoid
+  restoring empty, malformed, or stale snapshots.
+- Keep backup transport progress off hook stdout and improve private backups,
+  secret scanning, and symbolic-link handling.
+
 ## [0.2.6](https://github.com/maxgfr/codexify/compare/v0.2.5...v0.2.6) (2026-10-29)
 
 
@@ -25,15 +58,6 @@
 ### Bug Fixes
 
 * diagnose broken Codex hook commands ([2d1ea94](https://github.com/maxgfr/codexify/commit/2d1ea9435aae184c23dff098b85b6908dcabe6ce))
-
-## Unreleased
-
-### Fixed
-
-- Detect malformed hook configuration, missing executables, and relative hook
-  script paths in `codexify doctor`.
-- Preserve a native notification fallback when Ghostty accepts OSC 777 without
-  displaying a visible banner.
 
 ## [0.2.2](https://github.com/maxgfr/codexify/compare/v0.2.1...v0.2.2) (2026-08-26)
 

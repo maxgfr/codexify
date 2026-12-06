@@ -6,17 +6,21 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Profile {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ProfileFile {
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    // Track the last shipped values, not just the preset names. Manual edits
+    // detach a preset automatically; an explicit profile add also detaches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_defaults: Option<BTreeMap<String, Profile>>,
 }
 
 impl ProfileFile {
@@ -25,26 +29,29 @@ impl ProfileFile {
             (
                 "balanced".to_owned(),
                 Profile {
-                    model: "gpt-6-luna".to_owned(),
-                    effort: Some("medium".to_owned()),
+                    model: "gpt-6.2-sol".to_owned(),
+                    effort: Some("high".to_owned()),
                 },
             ),
             (
                 "fast".to_owned(),
                 Profile {
-                    model: "gpt-6-luna".to_owned(),
-                    effort: Some("low".to_owned()),
+                    model: "gpt-6.2-sol".to_owned(),
+                    effort: Some("medium".to_owned()),
                 },
             ),
             (
                 "quality".to_owned(),
                 Profile {
-                    model: "gpt-6-luna".to_owned(),
+                    model: "gpt-6.2-astra".to_owned(),
                     effort: Some("xhigh".to_owned()),
                 },
             ),
         ]);
-        Self { profiles }
+        Self {
+            managed_defaults: Some(profiles.clone()),
+            profiles,
+        }
     }
 
     pub fn load(paths: &Paths) -> Result<Self> {
@@ -54,13 +61,111 @@ impl ProfileFile {
             defaults.save(paths)?;
             return Ok(defaults);
         }
-        toml::from_str(&raw).context("failed to parse profiles.toml")
+        let mut file: Self = toml::from_str(&raw).context("failed to parse profiles.toml")?;
+        let before = file.clone();
+        file.refresh_defaults();
+        if file != before {
+            file.save(paths)?;
+        }
+        Ok(file)
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let raw = toml::to_string_pretty(self)?;
-        atomic_write(&paths.profiles(), raw.as_bytes(), &paths.state)
+        let raw = read_or_empty(&paths.profiles())?;
+        let mut doc = raw.parse::<toml_edit::DocumentMut>()?;
+        let previous: Self = toml::from_str(&raw)?;
+        if self.profiles != previous.profiles {
+            for name in previous.profiles.keys() {
+                if !self.profiles.contains_key(name)
+                    && let Some(table) = doc
+                        .get_mut("profiles")
+                        .and_then(toml_edit::Item::as_table_like_mut)
+                {
+                    table.remove(name);
+                }
+            }
+            for (name, profile) in &self.profiles {
+                if previous.profiles.get(name) != Some(profile) {
+                    let item = &mut doc["profiles"][name];
+                    codex_config::replace_value(
+                        &mut item["model"],
+                        codex_config::string_item(&profile.model),
+                    );
+                    if let Some(effort) = &profile.effort {
+                        codex_config::replace_value(
+                            &mut item["effort"],
+                            codex_config::string_item(effort),
+                        );
+                    } else if let Some(table) = item.as_table_like_mut() {
+                        table.remove("effort");
+                    }
+                }
+            }
+            // A deliberately empty profiles table must survive a reload.
+            if doc.get("profiles").is_none() {
+                doc["profiles"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+        }
+        if self.managed_defaults != previous.managed_defaults {
+            let mut table = toml_edit::Table::new();
+            if let Some(defaults) = &self.managed_defaults {
+                for (name, profile) in defaults {
+                    let mut entry = toml_edit::Table::new();
+                    entry["model"] = codex_config::string_item(&profile.model);
+                    if let Some(effort) = &profile.effort {
+                        entry["effort"] = codex_config::string_item(effort);
+                    }
+                    table[name] = toml_edit::Item::Table(entry);
+                }
+            }
+            doc["managed_defaults"] = toml_edit::Item::Table(table);
+        }
+        atomic_write(&paths.profiles(), doc.to_string().as_bytes(), &paths.state)
     }
+
+    fn refresh_defaults(&mut self) {
+        let current = Self::defaults().profiles;
+        let managed = self.managed_defaults.take().unwrap_or_else(|| {
+            // Files from releases predating management metadata: migrate only
+            // exact values shipped by Codexify, never arbitrary custom values.
+            self.profiles
+                .iter()
+                .filter(|(name, profile)| {
+                    current.get(*name) == Some(*profile) || is_legacy_default(name, profile)
+                })
+                .map(|(name, profile)| (name.clone(), profile.clone()))
+                .collect()
+        });
+        let mut updated = BTreeMap::new();
+        for (name, baseline) in managed {
+            if self.profiles.get(&name) == Some(&baseline)
+                && let Some(default) = current.get(&name)
+            {
+                self.profiles.insert(name.clone(), default.clone());
+                updated.insert(name, default.clone());
+            }
+        }
+        self.managed_defaults = Some(updated);
+    }
+
+    fn detach(&mut self, name: &str) {
+        if let Some(managed) = &mut self.managed_defaults {
+            managed.remove(name);
+        }
+    }
+}
+
+fn is_legacy_default(name: &str, profile: &Profile) -> bool {
+    matches!(
+        (name, profile.model.as_str(), profile.effort.as_deref()),
+        (
+            "quality",
+            "gpt-5.6" | "gpt-5.6-terra" | "gpt-6-luna",
+            Some("xhigh")
+        ) | ("balanced", "gpt-5.6" | "gpt-6-luna", Some("medium"))
+            | ("fast", "gpt-5.6-luna", Some("medium"))
+            | ("fast", "gpt-6-luna", Some("low"))
+    )
 }
 
 pub fn use_target(paths: &Paths, target: &str, effort: Option<&str>) -> Result<()> {
@@ -72,15 +177,22 @@ pub fn use_target(paths: &Paths, target: &str, effort: Option<&str>) -> Result<(
     let selected = profiles.profiles.get(target);
     let model = selected.map_or(target, |profile| profile.model.as_str());
     let effort = effort.or_else(|| selected.and_then(|profile| profile.effort.as_deref()));
+    validate_name(model, "model")?;
+    if let Some(value) = effort {
+        validate_effort(value)?;
+    }
 
     let mut state = ManagedState::load(paths)?;
     let mut doc = codex_config::load(paths)?;
     codex_config::capture(doc.get("model"), &mut state.model);
     codex_config::capture(doc.get("model_reasoning_effort"), &mut state.effort);
     state.save(paths)?;
-    doc["model"] = codex_config::string_item(model);
+    codex_config::replace_value(&mut doc["model"], codex_config::string_item(model));
     if let Some(value) = effort {
-        doc["model_reasoning_effort"] = codex_config::string_item(value);
+        codex_config::replace_value(
+            &mut doc["model_reasoning_effort"],
+            codex_config::string_item(value),
+        );
     } else {
         doc.remove("model_reasoning_effort");
     }
@@ -104,6 +216,10 @@ pub fn use_profile(paths: &Paths, name: &str) -> Result<()> {
 
 pub fn reset(paths: &Paths) -> Result<()> {
     let mut state = ManagedState::load(paths)?;
+    if !state.model.captured && !state.effort.captured {
+        println!("No managed model configuration to restore.");
+        return Ok(());
+    }
     let mut doc = codex_config::load(paths)?;
     codex_config::restore_key(&mut doc, "model", &mut state.model)?;
     codex_config::restore_key(&mut doc, "model_reasoning_effort", &mut state.effort)?;
@@ -144,6 +260,7 @@ pub fn add(paths: &Paths, name: &str, model: &str, effort: Option<&str>) -> Resu
         validate_effort(value)?;
     }
     let mut profiles = ProfileFile::load(paths)?;
+    profiles.detach(name);
     profiles.profiles.insert(
         name.to_owned(),
         Profile {
@@ -161,8 +278,25 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     if profiles.profiles.remove(name).is_none() {
         bail!("unknown profile '{name}'");
     }
+    profiles.detach(name);
     profiles.save(paths)?;
     println!("Removed profile '{name}'.");
+    Ok(())
+}
+
+pub fn reset_profile(paths: &Paths, name: &str) -> Result<()> {
+    let default = ProfileFile::defaults()
+        .profiles
+        .remove(name)
+        .with_context(|| format!("'{name}' is not a built-in preset"))?;
+    let mut profiles = ProfileFile::load(paths)?;
+    profiles.profiles.insert(name.to_owned(), default.clone());
+    profiles
+        .managed_defaults
+        .get_or_insert_with(BTreeMap::new)
+        .insert(name.to_owned(), default);
+    profiles.save(paths)?;
+    println!("Restored managed default preset '{name}'.");
     Ok(())
 }
 

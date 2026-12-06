@@ -1,6 +1,6 @@
 # Codexify preserves comments and unrelated values in ~/.codex/config.toml.
-model = "gpt-5.6"
-model_reasoning_effort = "medium"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
 notify = ["/opt/homebrew/bin/codexify", "notify", "emit", "--source", "codex"]
 
 [tui]

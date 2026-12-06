@@ -5,6 +5,7 @@ pub mod codex_config;
 pub mod command;
 pub mod doctor;
 pub mod fsutil;
+mod hooks;
 pub mod launcher;
 pub mod notify;
 pub mod paths;

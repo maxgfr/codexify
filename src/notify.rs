@@ -1,6 +1,7 @@
 use crate::codex_config;
 use crate::command;
 use crate::fsutil::{atomic_write, read_or_empty};
+use crate::hooks;
 use crate::paths::Paths;
 use crate::state::ManagedState;
 use anyhow::{Context, Result, bail};
@@ -11,14 +12,19 @@ use std::process::{Command, Stdio};
 use toml_edit::{Array, Item, Value as TomlValue};
 
 const STATUS_MESSAGE: &str = "Codexify Action Required notification";
+const HOOK_ARGS: &[&str] = &["notify", "emit", "--source", "hook"];
+const CALLBACK_ARGS: &[&str] = &["notify", "emit", "--source", "codex"];
 
 pub fn on(paths: &Paths, executable: &std::path::Path) -> Result<()> {
-    if !executable.is_absolute() {
+    if !executable.is_absolute() || executable.to_string_lossy().contains('~') {
         bail!("Codexify notification callbacks require an absolute binary path");
     }
     let mut state = ManagedState::load(paths)?;
     let mut doc = codex_config::load(paths)?;
-    codex_config::capture(doc.get("notify"), &mut state.notify);
+    codex_config::ensure_table(&doc, "tui")?;
+    // Do not capture an orphaned Codexify callback as the user's previous callback.
+    let previous = doc.get("notify").filter(|item| !is_owned_callback(item));
+    codex_config::capture(previous, &mut state.notify);
     if !state.tui_notifications.captured {
         state.tui_table_existed = doc.get("tui").is_some();
     }
@@ -50,11 +56,20 @@ pub fn on(paths: &Paths, executable: &std::path::Path) -> Result<()> {
     callback.push("emit");
     callback.push("--source");
     callback.push("codex");
-    doc["notify"] = Item::Value(TomlValue::Array(callback));
+    codex_config::replace_value(&mut doc["notify"], Item::Value(TomlValue::Array(callback)));
 
-    doc["tui"]["notifications"] = merged_notifications(current_tui.as_ref());
-    doc["tui"]["notification_method"] = codex_config::string_item("bel");
-    doc["tui"]["notification_condition"] = codex_config::string_item("always");
+    codex_config::replace_value(
+        &mut doc["tui"]["notifications"],
+        merged_notifications(current_tui.as_ref()),
+    );
+    codex_config::replace_value(
+        &mut doc["tui"]["notification_method"],
+        codex_config::string_item("bel"),
+    );
+    codex_config::replace_value(
+        &mut doc["tui"]["notification_condition"],
+        codex_config::string_item("always"),
+    );
     codex_config::save(paths, &doc)?;
     write_hook_document(paths, &hooks)?;
     println!("Notifications enabled.");
@@ -66,22 +81,11 @@ fn merged_notifications(item: Option<&Item>) -> Item {
     if item.and_then(Item::as_bool) == Some(true) {
         return item.cloned().expect("the notifications item is present");
     }
-    let mut values = Vec::new();
-    if let Some(array) = item.and_then(Item::as_array) {
-        for value in array.iter().filter_map(|value| value.as_str()) {
-            if !values.iter().any(|current| current == value) {
-                values.push(value.to_owned());
-            }
-        }
-    }
+    let mut result = item.and_then(Item::as_array).cloned().unwrap_or_default();
     for required in ["agent-turn-complete", "approval-requested"] {
-        if !values.iter().any(|current| current == required) {
-            values.push(required.to_owned());
+        if !result.iter().any(|value| value.as_str() == Some(required)) {
+            result.push(required);
         }
-    }
-    let mut result = Array::new();
-    for value in values {
-        result.push(value);
     }
     Item::Value(TomlValue::Array(result))
 }
@@ -89,26 +93,72 @@ fn merged_notifications(item: Option<&Item>) -> Item {
 pub fn off(paths: &Paths) -> Result<()> {
     let mut state = ManagedState::load(paths)?;
     let mut doc = codex_config::load(paths)?;
-    codex_config::restore_key(&mut doc, "notify", &mut state.notify)?;
+    let changed = restore_config(&mut doc, &mut state)?;
+    if changed {
+        codex_config::save(paths, &doc)?;
+    }
+    remove_hook(paths)?;
+    if changed || state.notifications_enabled {
+        state.notifications_enabled = false;
+        state.save(paths)?;
+    }
+    println!("Notifications disabled and previous callbacks restored.");
+    Ok(())
+}
+
+pub(crate) fn is_owned_callback(item: &Item) -> bool {
+    let Some(array) = item.as_array() else {
+        return false;
+    };
+    array.len() == CALLBACK_ARGS.len() + 1
+        && array
+            .get(0)
+            .and_then(TomlValue::as_str)
+            .is_some_and(command::is_codexify_binary)
+        && array
+            .iter()
+            .skip(1)
+            .zip(CALLBACK_ARGS)
+            .all(|(value, arg)| value.as_str() == Some(*arg))
+}
+
+pub(crate) fn restore_config(
+    doc: &mut toml_edit::DocumentMut,
+    state: &mut ManagedState,
+) -> Result<bool> {
+    let captured = state.notify.captured
+        || state.tui_notifications.captured
+        || state.tui_notification_method.captured
+        || state.tui_notification_condition.captured;
+    let owned = doc.get("notify").is_some_and(is_owned_callback);
+    if !captured && !owned {
+        return Ok(false);
+    }
+    if state.tui_notifications.captured
+        || state.tui_notification_method.captured
+        || state.tui_notification_condition.captured
+    {
+        codex_config::ensure_table(doc, "tui")?;
+    }
+    if !state.notify.captured && owned {
+        doc.remove("notify");
+    }
+    codex_config::restore_key(doc, "notify", &mut state.notify)?;
+    codex_config::restore_table_key(doc, "tui", "notifications", &mut state.tui_notifications)?;
     codex_config::restore_table_key(
-        &mut doc,
-        "tui",
-        "notifications",
-        &mut state.tui_notifications,
-    )?;
-    codex_config::restore_table_key(
-        &mut doc,
+        doc,
         "tui",
         "notification_method",
         &mut state.tui_notification_method,
     )?;
     codex_config::restore_table_key(
-        &mut doc,
+        doc,
         "tui",
         "notification_condition",
         &mut state.tui_notification_condition,
     )?;
-    if !state.tui_table_existed
+    if captured
+        && !state.tui_table_existed
         && doc
             .get("tui")
             .and_then(Item::as_table_like)
@@ -116,12 +166,7 @@ pub fn off(paths: &Paths) -> Result<()> {
     {
         doc.remove("tui");
     }
-    codex_config::save(paths, &doc)?;
-    remove_hook(paths)?;
-    state.notifications_enabled = false;
-    state.save(paths)?;
-    println!("Notifications disabled and previous callbacks restored.");
-    Ok(())
+    Ok(true)
 }
 
 pub fn status(paths: &Paths) -> Result<()> {
@@ -245,7 +290,7 @@ fn chain_previous(paths: &Paths, payload: &str) {
     let Some((program, rest)) = args.split_first() else {
         return;
     };
-    if program.contains("codexify") {
+    if command::is_codexify_binary(program) && rest == CALLBACK_ARGS {
         return;
     }
     let _ = Command::new(program)
@@ -462,30 +507,8 @@ pub fn remove_hook(paths: &Paths) -> Result<()> {
     atomic_write(&paths.hooks(), &bytes, &paths.state)
 }
 
-fn remove_owned_from_json(root: &mut Value) -> bool {
-    let Some(groups) = root
-        .get_mut("hooks")
-        .and_then(Value::as_object_mut)
-        .and_then(|events| events.get_mut("PermissionRequest"))
-        .and_then(Value::as_array_mut)
-    else {
-        return false;
-    };
-    let before = serde_json::to_vec(&*groups).ok();
-    for group in groups.iter_mut() {
-        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            handlers.retain(|handler| {
-                handler.get("statusMessage").and_then(Value::as_str) != Some(STATUS_MESSAGE)
-            });
-        }
-    }
-    groups.retain(|group| {
-        group
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_none_or(|handlers| !handlers.is_empty())
-    });
-    before != serde_json::to_vec(&*groups).ok()
+pub(crate) fn remove_owned_from_json(root: &mut Value) -> bool {
+    hooks::remove_owned(root, "PermissionRequest", STATUS_MESSAGE, HOOK_ARGS)
 }
 
 fn has_owned_hook(paths: &Paths) -> Result<bool> {
@@ -503,10 +526,9 @@ fn has_owned_hook(paths: &Paths) -> Result<bool> {
                     .get("hooks")
                     .and_then(Value::as_array)
                     .is_some_and(|handlers| {
-                        handlers.iter().any(|handler| {
-                            handler.get("statusMessage").and_then(Value::as_str)
-                                == Some(STATUS_MESSAGE)
-                        })
+                        handlers
+                            .iter()
+                            .any(|handler| hooks::is_owned(handler, STATUS_MESSAGE, HOOK_ARGS))
                     })
             })
         }))

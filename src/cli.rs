@@ -21,6 +21,8 @@ pub fn dispatch(paths: &Paths, args: Vec<OsString>) -> Result<i32> {
             println!("codexify {}", crate::VERSION);
             Ok(0)
         }
+        // Explicit escape hatch for native commands colliding with our own.
+        Some("codex") => launcher::run(paths, &args[1..], None),
         Some("use") => {
             let target = text_arg(&args, 1, "usage: codexify use <model|preset> [effort]")?;
             profiles::use_target(paths, target, args.get(2).and_then(|value| value.to_str()))?;
@@ -80,7 +82,11 @@ fn profile(paths: &Paths, args: &[OsString]) -> Result<i32> {
             paths,
             text_arg(args, 1, "usage: codexify profile remove <name>")?,
         )?,
-        _ => bail!("usage: codexify profile list|show|add|use|remove"),
+        Some("reset") => profiles::reset_profile(
+            paths,
+            text_arg(args, 1, "usage: codexify profile reset <preset>")?,
+        )?,
+        _ => bail!("usage: codexify profile list|show|add|use|remove|reset"),
     }
     Ok(0)
 }
@@ -175,9 +181,9 @@ fn backup_command(paths: &Paths, args: &[OsString]) -> Result<i32> {
 }
 
 fn launch(paths: &Paths, args: Vec<OsString>) -> Result<i32> {
-    let mut forwarded = Vec::with_capacity(args.len());
     let mut mode = None;
-    for arg in args {
+    let mut consumed = 0;
+    for arg in &args {
         if arg == "--caffeine" {
             mode = Some(Mode::System);
         } else if let Some(value) = arg
@@ -186,10 +192,11 @@ fn launch(paths: &Paths, args: Vec<OsString>) -> Result<i32> {
         {
             mode = Some(Mode::parse(value)?);
         } else {
-            forwarded.push(arg);
+            break;
         }
+        consumed += 1;
     }
-    launcher::run(paths, &forwarded, mode)
+    launcher::run(paths, &args[consumed..], mode)
 }
 
 fn passthrough(program: &str, args: &[OsString]) -> Result<i32> {
@@ -200,13 +207,10 @@ fn passthrough(program: &str, args: &[OsString]) -> Result<i32> {
 
 fn purge(paths: &Paths) -> Result<i32> {
     let state = crate::state::ManagedState::load(paths)?;
-    if state.notifications_enabled {
-        notify::off(paths)?;
-    } else {
-        notify::remove_hook(paths)?;
-    }
-    if state.backup_hooks {
-        backup::set_hooks(paths, &std::env::current_exe()?, false)?;
+    notify::off(paths)?;
+    backup::set_hooks(paths, &std::env::current_exe()?, false)?;
+    if state.model.captured || state.effort.captured {
+        profiles::reset(paths)?;
     }
     if paths.state.exists() {
         fs::remove_dir_all(&paths.state)?;
@@ -239,7 +243,7 @@ fn option_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
 
 pub fn print_help() {
     println!(
-        "codexify {version}\n\nA practical Codex CLI toolbelt. Unknown options and commands are passed to Codex.\n\nUSAGE:\n  codexify [--caffeine[=system|display]] [CODEX_ARGS...]\n  codexify <COMMAND>\n\nCOMMANDS:\n  use <model|preset> [effort]       Select a model or editable preset\n  reset                             Restore Codex's native model settings\n  profile list|show|add|use|remove Manage editable profiles\n  notify on|off|status|test         Manage completion and approval notifications\n  caffeine on|off|status            Manage persistent keep-awake mode\n  backup init|push|pull|import      Back up the global allow-list\n  backup status|auto|hooks|off      Manage bounded backup automation\n  sync [ARGS...]                    Delegate project synchronization to Conforme\n  status                            Show the effective Codexify state\n  doctor                            Diagnose dependencies and configuration\n  config                            Print configuration paths\n  purge                             Detach integrations and remove Codexify state\n  help                              Show this help\n  version                           Show the version\n\nPRESETS:\n  quality · balanced · fast\n\nNo configuration is changed until an explicit management command is run.",
+        "codexify {version}\n\nA practical Codex CLI toolbelt. Unknown options and commands are passed to Codex. Leading --caffeine options are consumed only by Codexify.\n\nUSAGE:\n  codexify [--caffeine[=system|display]] [CODEX_ARGS...]\n  codexify <COMMAND>\n\nCOMMANDS:\n  use <model|preset> [effort]       Select a model or editable preset\n  reset                             Restore Codex's native model settings\n  profile list|show|add|use|remove|reset  Manage editable profiles\n  notify on|off|status|test         Manage completion and approval notifications\n  caffeine on|off|status            Manage persistent keep-awake mode\n  backup init|push|pull|import      Back up the global allow-list\n  backup status|auto|hooks|off      Manage bounded backup automation\n  codex [ARGS...]                   Forward exact arguments to native Codex\n  sync [ARGS...]                    Delegate project synchronization to Conforme\n  status                            Show the effective Codexify state\n  doctor                            Diagnose dependencies and configuration\n  config                            Print configuration paths\n  purge                             Restore managed settings and remove Codexify state\n  help                              Show this help\n  version                           Show the version\n\nPRESETS:\n  quality · balanced · fast\n\nNo configuration is changed until an explicit management command is run.",
         version = crate::VERSION
     );
 }

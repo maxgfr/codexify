@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use chrono::Utc;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn read_or_empty(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
@@ -20,19 +20,32 @@ pub fn backup_before_write(path: &Path, state_dir: &Path) -> Result<Option<PathB
     fs::create_dir_all(&backup_dir)
         .with_context(|| format!("failed to create {}", backup_dir.display()))?;
     let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("file");
-    let stamp = Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?;
+    let stamp = format!("{:010}.{:09}", elapsed.as_secs(), elapsed.subsec_nanos());
     let target = backup_dir.join(format!("{name}.{stamp}.bak"));
-    fs::copy(path, &target).with_context(|| {
-        format!(
-            "failed to back up {} to {}",
-            path.display(),
-            target.display()
-        )
-    })?;
+    // Backup files may contain private configuration. Create them with the
+    // private permissions of a temporary file, then persist without clobbering.
+    let mut temp = tempfile::NamedTempFile::new_in(&backup_dir)?;
+    std::io::copy(&mut fs::File::open(path)?, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(&target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to back up {}", path.display()))?;
+    sync_parent(&backup_dir)?;
     Ok(Some(target))
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => {
+            anyhow::bail!("refusing to replace a non-regular file: {}", path.display());
+        }
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -45,6 +58,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
     temp.as_file_mut().write_all(bytes)?;
+    if let Some(metadata) = metadata {
+        temp.as_file().set_permissions(metadata.permissions())?;
+    }
     temp.as_file_mut().sync_all()?;
     temp.persist(path)
         .map_err(|error| error.error)
