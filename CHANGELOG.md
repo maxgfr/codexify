@@ -1,3 +1,10 @@
+# [0.3.0](https://github.com/maxgfr/codexify/compare/v0.2.6...v0.3.0) (2026-12-06)
+
+
+### Features
+
+* modernize Codexify and automatically refresh default profiles ([adabb4a](https://github.com/maxgfr/codexify/commit/adabb4ae1c32eb8d8b3f8b0e6aae650d45235efc))
+
 ## Unreleased
 
 ### Added
