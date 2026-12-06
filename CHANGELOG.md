@@ -1,3 +1,10 @@
+# [0.4.0](https://github.com/maxgfr/codexify/compare/v0.3.0...v0.4.0) (2026-12-06)
+
+
+### Features
+
+* resolve automatic model profiles from the Codex catalog ([d079891](https://github.com/maxgfr/codexify/commit/d0798917e7ff52c62074a3dc0afc766a53b5cfe1))
+
 ## Unreleased
 
 ### Added
