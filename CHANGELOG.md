@@ -1,3 +1,12 @@
+## [0.5.1](https://github.com/maxgfr/codexify/compare/v0.5.0...v0.5.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **backup:** find Hugging Face tokens, and no key in a word ([7d9da87](https://github.com/maxgfr/codexify/commit/7d9da876007d25693ea7f1a44457575f42497855))
+* **backup:** never publish what a .gitignore excludes ([cb151db](https://github.com/maxgfr/codexify/commit/cb151dbadf83c50d4104c970ed4f6447ee7f5401))
+* **backup:** stop a push that holds a password in a URL ([db2f4a0](https://github.com/maxgfr/codexify/commit/db2f4a06bc34bd45ae112f06d7bf4a498472849b))
+
 # [0.5.0](https://github.com/maxgfr/codexify/compare/v0.4.0...v0.5.0) (2026-12-22)
 
 
