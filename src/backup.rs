@@ -700,9 +700,11 @@ impl Assignments {
             reference: Regex::new(concat!(
                 r"^\$|\$[({]|\$[A-Z_]{3}|\{\{|%[({]|<[^>]*>|^[a-z][a-z0-9+.-]*:|^[@#/.~*^\[(]|",
                 r"^[\w./-]*[./][\w./-]*#|^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$|",
-                r"\[[^\]]*\]|\([^)]*\)|\\[dswb]|\{[0-9,]+\}",
+                r"\[[^\]]*\]|\([^)]*\)|\\[dswb]|\{[0-9,]+\}|",
+                // "!form.password.value"
+                r"^!+[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$",
             ))?,
-            mark: Regex::new(r"[0-9]|[A-Za-z][!^~]+[A-Za-z]")?,
+            mark: Regex::new(r"[0-9]|[A-Za-z][!^~]+[A-Za-z]|^[!&]")?,
             placeholder: Placeholder::new()?,
         })
     }
@@ -725,27 +727,39 @@ impl Assignments {
     }
 }
 
-/// A value that says itself that it is none: "YOUR_GITHUB_TOKEN". It has no
-/// digit, and nothing but words.
+/// A value that says itself that it is none: "YOUR_GITHUB_TOKEN". All of it has
+/// to, as a passphrase may hold any word, "example" included. So it is made of the
+/// words of such texts, one of which gives it away, or it is "your", what the
+/// credential is for, and what it is.
 struct Placeholder {
-    words: Regex,
     telling: Regex,
+    words: Regex,
+    yours: Regex,
 }
 
 impl Placeholder {
     fn new() -> Result<Self> {
+        const KIND: &str = "token|key|secret|password|passphrase|credentials?|value|id";
         Ok(Self {
-            words: Regex::new(r"^[A-Za-z]+(?:[-_.]+[A-Za-z]+)*[-_.]*$|^[xX*._-]+$")?,
             telling: Regex::new(concat!(
                 r"(?i)(?:^|[-_.])(?:your|placeholder|redacted|example|change[-_]?(?:me|this|it)|",
-                r"replace[-_]?(?:me|this|it|with)|(?:insert|enter|paste|put)[-_].*[-_]here)(?:$|[-_.])|",
-                r"(?:^|[-_.])x{4,}(?:$|[-_.])|^[xX*._-]+$",
+                r"replace[-_]?(?:me|this|it|with)|(?:insert|enter|paste|put)[-_].*[-_]here|",
+                r"x{4,})(?:$|[-_.])|^[xX*._-]+$",
+            ))?,
+            words: Regex::new(&format!(
+                r"(?i)^(?:(?:{KIND}|your|my|the|an?|this|it|me|with|in|here|goes|please|{}|{}|{})(?:[-_.]+|$))+$|^[xX*._-]+$",
+                "placeholder|redacted|example|sample|dummy|fake|test|real|actual|own|new|x{4,}",
+                "(?:change|replace)(?:me|this|it)?|insert|enter|paste|put|add|set|fill",
+                "api|apikey|access|auth|bearer|client|user|account|private|public|secure|strong",
+            ))?,
+            yours: Regex::new(&format!(
+                r"(?i)^(?:(?:replace[-_]with|insert|enter|paste|put)[-_])?your(?:[-_.][a-z]+){{0,3}}[-_.](?:{KIND})(?:[-_](?:goes[-_])?here)?$",
             ))?,
         })
     }
 
     fn is_match(&self, value: &str) -> bool {
-        self.words.is_match(value) && self.telling.is_match(value)
+        self.telling.is_match(value) && self.words.is_match(value) || self.yours.is_match(value)
     }
 }
 
@@ -1875,6 +1889,15 @@ mod tests {
             "token = \"fake-test-token-value123\"",
             "token = \"your-token-is-fake-test-value123\"",
             "api_key: abcdefghijklmnop!rest",
+            // A mark in front, and a word of placeholders in a passphrase
+            concat!(r#"PASSWORD="!synthetic"#, r#"-password""#),
+            concat!(r#"PASSWORD="correct-horse"#, r#"-battery-example""#),
+            concat!("password: correct-horse", "-battery-example"),
+            concat!(r#"password = "!Synth3tic"#, r#".passw0rd""#),
+            concat!(r#"password = "example-horse"#, r#"-battery-staple""#),
+            concat!(r#"password = "change-me-horse"#, r#"-battery""#),
+            concat!(r#"token = "insert-coin-and"#, r#"-play-here""#),
+            concat!(r#"token = "correct-xxxx"#, r#"-horse-battery""#),
         ] {
             let findings = scan(line);
             assert_eq!(findings.len(), 1, "{line}");
@@ -1887,6 +1910,9 @@ mod tests {
             r#"token = "xxxxxxxxxxxxxxxxxxxxxxxx""#,
             r#"password = "change-me-change-me""#,
             r#"secret = "INSERT_THE_SECRET_HERE""#,
+            r#"token = "example-api-token-value""#,
+            r#"token = "PASTE_YOUR_SLACK_BOT_TOKEN_HERE""#,
+            r#"has-password="!form.password.value""#,
             r#"password = "<a password of 16 characters>""#,
             r#"password = "<your-password-1234>""#,
             r#"password = "${DB_PASSWORD_2:-unset}""#,
