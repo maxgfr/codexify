@@ -1,3 +1,16 @@
+# [0.5.0](https://github.com/maxgfr/codexify/compare/v0.4.0...v0.5.0) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** update serde_json past three advisories ([cd0c119](https://github.com/maxgfr/codexify/commit/cd0c119b8ed648fedad61264c26eaa108994ecfe))
+* **notify:** keep what the user changed and restore the rest exactly ([fe17af6](https://github.com/maxgfr/codexify/commit/fe17af6d063f31fd67ee98c50a614e4f777f9c43))
+
+
+### Features
+
+* **backup:** complete backups that recover and report by themselves ([9359bd1](https://github.com/maxgfr/codexify/commit/9359bd10f0729771d007e67938a42e4814d7e595))
+
 # [0.4.0](https://github.com/maxgfr/codexify/compare/v0.3.0...v0.4.0) (2026-12-06)
 
 
