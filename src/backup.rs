@@ -945,7 +945,37 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
     {
         bail!("remote repository does not contain a codex/ snapshot");
     }
-    copy_tree(&source, snapshot)
+    copy_tree(&source, snapshot)?;
+    refuse_names_that_meet(
+        &source,
+        git.bytes(&["ls-files", "-z", "--", "."])?
+            .split(|byte| *byte == 0)
+            .filter_map(|name| path_from_git(name).ok())
+            .filter_map(|name| Some(name.strip_prefix("codex").ok()?.to_path_buf())),
+    )
+}
+
+/// Two names of the backup may be one file here, such as `File` and `file` on
+/// macOS. One would be lost, and then disappear from the backup too.
+fn refuse_names_that_meet(root: &Path, names: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let mut files = BTreeMap::new();
+    for name in names {
+        let path = root.join(&name);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        if let Some(other) = files.insert(fs::canonicalize(&path)?, name.clone())
+            && other != name
+        {
+            bail!(
+                "the backup has two files that would be one on this machine, so nothing was \
+                 changed: {} and {}. Rename one where the backup comes from and push again",
+                other.display(),
+                name.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Bring the cache to the state of the remote, whatever an earlier run left in
@@ -1062,11 +1092,7 @@ fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path) -> Result<
         if !entry.file_type().is_file() {
             continue;
         }
-        let relative = entry
-            .path()
-            .strip_prefix(snapshot)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = manifest_name(entry.path().strip_prefix(snapshot)?)?;
         let flat = flatten_name(&relative);
         if command::is_executable(entry.path()) {
             executables.push(relative.clone());
@@ -1100,10 +1126,7 @@ fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path) -> Result<
         let old_manifest: BTreeMap<String, String> =
             serde_json::from_str(&gist_file_content(manifest_file)?)?;
         source.record_exposed(old_manifest.values().cloned(), |directory| {
-            let path = directory
-                .join(RULE_FILE)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let path = manifest_name(&directory.join(RULE_FILE))?;
             old_manifest
                 .iter()
                 .find(|(_, relative)| **relative == path)
@@ -1143,10 +1166,10 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
         Some(file) => serde_json::from_str(&gist_file_content(file)?)?,
         None => BTreeSet::new(),
     };
-    for (flat, relative) in manifest {
-        let safe = safe_relative(&relative)?;
+    for (flat, relative) in &manifest {
+        let safe = safe_relative(relative)?;
         let file = files
-            .get(&flat)
+            .get(flat)
             .with_context(|| format!("gist file '{flat}' is missing"))?;
         let content = hex_decode(&gist_file_content(file)?)?;
         let target = snapshot.join(safe);
@@ -1154,11 +1177,11 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         fs::write(&target, content)?;
-        if executables.contains(&relative) {
+        if executables.contains(relative) {
             make_executable(&target)?;
         }
     }
-    Ok(())
+    refuse_names_that_meet(snapshot, manifest.values().map(PathBuf::from))
 }
 
 fn create_secret_gist() -> Result<String> {
@@ -1554,6 +1577,20 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A path as every system writes it in a manifest. A `\` in a name is a letter
+/// like any other, except on Windows, which has none.
+fn manifest_name(relative: &Path) -> Result<String> {
+    let parts: Option<Vec<_>> = relative.iter().map(|part| part.to_str()).collect();
+    let parts = parts.with_context(|| {
+        format!(
+            "a gist cannot hold a name that is not valid Unicode, so nothing was pushed: {}. \
+             Rename it, or use a repository",
+            relative.display()
+        )
+    })?;
+    Ok(parts.join("/"))
+}
+
 fn flatten_name(relative: &str) -> String {
     format!("codexify-{}", hex_encode(relative.as_bytes()))
 }
@@ -1670,6 +1707,9 @@ fn arm_timeout(paths: &Paths, seconds: u64) -> Result<()> {
 }
 
 fn safe_relative(value: &str) -> Result<PathBuf> {
+    if cfg!(windows) && value.contains('\\') {
+        bail!("the backup has a file that cannot exist on Windows: {value}");
+    }
     let path = PathBuf::from(value);
     if value.is_empty()
         || path.is_absolute()

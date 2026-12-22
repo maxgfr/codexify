@@ -928,6 +928,71 @@ fn an_executable_file_stays_one_whatever_git_is_told_about_modes() {
     assert_ne!(mode & 0o100, 0);
 }
 
+#[test]
+fn names_that_look_alike_stay_apart() {
+    // FR-006 a gist took `a\b` for `a/b`, and a restore lost one of them.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/a\\b", "backslash");
+        world.put("skills/x/a/b", "folder");
+        world.ok(PUSH);
+        assert_eq!(world.published().len(), 3, "{backend:?}");
+        fs::remove_dir_all(world.codex.join("skills")).unwrap();
+        world.ok(PULL);
+        assert_eq!(
+            world.read("skills/x/a\\b").as_deref(),
+            Some("backslash"),
+            "{backend:?}"
+        );
+        assert_eq!(world.read("skills/x/a/b").as_deref(), Some("folder"));
+    }
+}
+
+#[test]
+fn a_backup_with_two_names_for_one_file_here_is_refused() {
+    // FR-006 one of `File` and `file` replaced the other without a word.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        if !world.ignores_case() {
+            return;
+        }
+        world.put("AGENTS.md", "# Agents");
+        world.ok(PUSH);
+        match backend {
+            Backend::Gist => {
+                world.publish_as_before("skills/x/File", "one");
+                world.publish_as_before("skills/x/file", "two");
+            }
+            // Only the index can hold both here
+            Backend::Repo => {
+                let work = world.temp.path().join("work");
+                world.git(
+                    world.temp.path(),
+                    &["clone", "--quiet", text(&world.remote()), "work"],
+                );
+                for name in ["File", "file"] {
+                    let source = world.temp.path().join("content");
+                    fs::write(&source, name).unwrap();
+                    let object = world.git(&work, &["hash-object", "-w", text(&source)]);
+                    let entry = format!("100644,{},codex/skills/x/{name}", object.trim());
+                    let args = ["-c", "core.ignoreCase=false", "update-index", "--add"];
+                    world.git(&work, &[&args[..], &["--cacheinfo", &entry]].concat());
+                }
+                world.git(&work, &["commit", "--quiet", "-m", "both"]);
+                world.git(&work, &["push", "--quiet", "origin", "HEAD"]);
+            }
+        }
+        world.put("AGENTS.md", "# Changed");
+        let message = world.fails(PULL);
+        assert!(
+            message.contains("skills/x/File") && message.contains("skills/x/file"),
+            "{message}"
+        );
+        assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Changed"));
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 
