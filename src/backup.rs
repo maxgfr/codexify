@@ -1,5 +1,9 @@
 use crate::command;
+use crate::exclusions::{
+    Exclusions, RULE_FILE, Rules, directories, read_rule_file, read_rules, topmost,
+};
 use crate::fsutil::{atomic_write, read_or_empty};
+use crate::git::Git;
 use crate::hooks;
 use crate::notify;
 use crate::paths::Paths;
@@ -102,9 +106,9 @@ impl PushOutcome {
 
     fn print_ignored(&self, target: &str) {
         if !self.left_out.is_empty() {
-            println!("Not backed up, because a .gitignore excludes it; it stays on this machine:");
+            println!("Not backed up, because git ignores it; it stays on this machine:");
             print_list(&self.left_out);
-            println!("To back one up, un-ignore it in the .gitignore of that skill.");
+            println!("To back one up, un-ignore it in the .gitignore next to it.");
         }
         if !self.exposed.is_empty() {
             println!("WARNING: ignored files were published by an earlier backup:");
@@ -337,10 +341,19 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
 fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
-    let left_out = collect_snapshot(paths, &snapshot)?;
-    PushOutcome::update(paths, |outcome| outcome.left_out.clone_from(&left_out));
-    if allowed_files(&snapshot)?.is_empty() {
+    let source = Source::read(paths)?;
+    source.copy_to(&snapshot)?;
+    PushOutcome::update(paths, |outcome| {
+        outcome.left_out = topmost(&source.files, &source.excluded);
+    });
+    if source.files.is_empty() {
         bail!("no allow-listed files to back up; remote data was not changed");
+    }
+    if source.files.len() == source.excluded.len() {
+        bail!(
+            "git ignores every allow-listed file, so there is nothing to back up; remote data was \
+             not changed. 'codexify backup status' names them"
+        );
     }
     let findings = scan_secrets(&snapshot)?;
     if !findings.is_empty() {
@@ -355,23 +368,94 @@ fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<
         bail!("backup blocked because potential secrets were detected");
     }
     match config.backend {
-        Backend::Repo => push_repo(paths, config, &snapshot, &left_out, bounded),
-        Backend::Gist => push_gist(paths, config, &snapshot, &left_out),
+        Backend::Repo => push_repo(&source, config, &snapshot, bounded),
+        Backend::Gist => push_gist(&source, config, &snapshot),
     }
 }
 
-/// Note the files of the remote's current version that are ignored here.
-fn record_exposed(paths: &Paths, remote: impl Iterator<Item = String>, left_out: &[String]) {
-    let exposed: Vec<_> = remote
-        .filter(|file| {
-            left_out.iter().any(|ignored| {
-                file.strip_prefix(ignored.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+/// The allow-listed files of the Codex home, and those that git excludes.
+struct Source<'a> {
+    paths: &'a Paths,
+    files: BTreeSet<PathBuf>,
+    rules: Rules,
+    exclusions: Exclusions,
+    excluded: BTreeSet<PathBuf>,
+}
+
+impl<'a> Source<'a> {
+    fn read(paths: &'a Paths) -> Result<Self> {
+        let files: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
+        let rules = read_rules(&paths.codex, &files)?;
+        let exclusions = Exclusions::new(paths, &files)?;
+        let excluded = exclusions.among(&files, &rules)?;
+        Ok(Self {
+            paths,
+            files,
+            rules,
+            exclusions,
+            excluded,
         })
-        .collect();
-    if !exposed.is_empty() {
-        PushOutcome::update(paths, |outcome| outcome.exposed.extend(exposed));
+    }
+
+    /// Copy what gets published, in its portable form.
+    fn copy_to(&self, target: &Path) -> Result<()> {
+        let paths = self.paths;
+        fs::create_dir_all(target)?;
+        for relative in self.files.difference(&self.excluded) {
+            let source = paths.codex.join(relative);
+            let destination = target.join(relative);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut bytes = fs::read(&source)?;
+            if relative == Path::new("config.toml") {
+                bytes = portable_config(paths, &bytes)?;
+            } else if relative == Path::new("hooks.json") {
+                bytes = portable_hooks(paths, &bytes)?;
+            } else {
+                bytes = encode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
+            }
+            fs::write(&destination, bytes)?;
+            if command::is_executable(&source) {
+                make_executable(&destination)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Note which files of the remote, or of its history, are excluded here. They
+    /// need not exist on this machine any more. `remote_rules` gives the
+    /// `.gitignore` of a directory that only the remote has.
+    fn record_exposed(
+        &self,
+        published: impl Iterator<Item = String>,
+        remote_rules: impl Fn(&Path) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let (here, names): (BTreeSet<_>, BTreeSet<_>) = published
+            .filter_map(|name| safe_relative(&name).ok())
+            .filter(|name| !name.iter().any(|part| part.eq_ignore_ascii_case(".git")))
+            .partition(|name| self.files.contains(name));
+        let mut rules = read_rules(&self.paths.codex, &names)?;
+        rules.extend(self.rules.clone());
+        for directory in directories(&names) {
+            if !self.paths.codex.join(&directory).is_dir()
+                && let Some(content) = remote_rules(&directory)?
+            {
+                rules.insert(directory, content);
+            }
+        }
+        let mut exposed = self.exclusions.among(&names, &rules)?;
+        exposed.extend(here.intersection(&self.excluded).cloned());
+        if !exposed.is_empty() {
+            PushOutcome::update(self.paths, |outcome| {
+                outcome.exposed.extend(
+                    exposed
+                        .iter()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                );
+            });
+        }
+        Ok(())
     }
 }
 
@@ -394,109 +478,9 @@ pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
 
 /// Copy what gets published to `target`, and name what git ignores instead.
 pub fn collect_snapshot(paths: &Paths, target: &Path) -> Result<Vec<String>> {
-    fs::create_dir_all(target)?;
-    let files = allowed_files(&paths.codex)?;
-    let ignored = ignored_files(&paths.codex, &files)?;
-    for relative in files {
-        if ignored.files.contains(&relative) {
-            continue;
-        }
-        let source = paths.codex.join(&relative);
-        let destination = target.join(&relative);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut bytes = fs::read(&source)?;
-        if relative == Path::new("config.toml") {
-            bytes = portable_config(paths, &bytes)?;
-        } else if relative == Path::new("hooks.json") {
-            bytes = portable_hooks(paths, &bytes)?;
-        } else {
-            bytes = encode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
-        }
-        fs::write(&destination, bytes)?;
-        if command::is_executable(&source) {
-            make_executable(&destination)?;
-        }
-    }
-    Ok(ignored.names)
-}
-
-#[derive(Default)]
-struct Ignored {
-    files: BTreeSet<PathBuf>,
-    /// The same for display, a directory standing for all it holds.
-    names: Vec<String>,
-}
-
-/// Which of `files` git ignores, by the `.gitignore` files among them and the
-/// user's global rules. A `.env` or a data folder was kept out of git on
-/// purpose: it is never published, and a restore leaves it alone.
-///
-/// Git walks a copy of the tree with empty files, so that neither the rules of
-/// a repository that happens to hold `root` nor the index of a skill's checkout
-/// interfere. It is asked to walk rather than given the names because it may
-/// spell an accented one differently from the file system.
-fn ignored_files(root: &Path, files: &[PathBuf]) -> Result<Ignored> {
-    let has_rules = files
-        .iter()
-        .any(|file| file.file_name().is_some_and(|name| name == ".gitignore"));
-    let Some(program) = command::find("git") else {
-        if has_rules {
-            bail!("git was not found in PATH, and is needed to read .gitignore files");
-        }
-        return Ok(Ignored::default());
-    };
-    let temp = tempfile::tempdir()?;
-    let git = Git {
-        program,
-        work: temp.path().to_path_buf(),
-        bounded: false,
-    };
-    git.run(&["init", "--quiet"])?;
-    for file in files {
-        let copy = temp.path().join(file);
-        if let Some(parent) = copy.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if file.file_name().is_some_and(|name| name == ".gitignore") {
-            fs::write(copy, fs::read(root.join(file))?)?;
-        } else {
-            fs::write(copy, "")?;
-        }
-    }
-    let listed = git.output(&[
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "--directory",
-        "-z",
-    ])?;
-    let mut names: Vec<String> = Vec::new();
-    for name in listed.split('\0').filter(|name| !name.is_empty()) {
-        let path = temp.path().join(name);
-        match name.strip_suffix('/') {
-            Some(directory) => {
-                fs::remove_dir_all(path)?;
-                names.push(directory.to_owned());
-            }
-            // Git may list a directory and then what is in it
-            None if path.exists() => {
-                fs::remove_file(path)?;
-                names.push(name.to_owned());
-            }
-            None => {}
-        }
-    }
-    Ok(Ignored {
-        files: files
-            .iter()
-            .filter(|file| !temp.path().join(file).exists())
-            .cloned()
-            .collect(),
-        names,
-    })
+    let source = Source::read(paths)?;
+    source.copy_to(target)?;
+    Ok(topmost(&source.files, &source.excluded))
 }
 
 /// Let everyone who may read the file run it, as `chmod +x` does.
@@ -570,7 +554,8 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
                 // backup repository), installed dependencies, and the skills
                 // Codex ships and updates itself.
                 let name = entry.file_name();
-                name != ".git"
+                // `.GIT` is one too on a file system that ignores case.
+                !name.eq_ignore_ascii_case(".git")
                     && name != "node_modules"
                     && entry.path() != root.join("skills/.system")
             });
@@ -701,109 +686,35 @@ impl UrlPasswords {
     }
 }
 
-/// Git for the backup cache. The snapshot is stored byte for byte, and no
-/// setting of the user's own repositories may get in the way: an unattended
-/// push cannot answer a passphrase prompt, and their hooks are not about it.
-struct Git {
-    program: PathBuf,
-    work: PathBuf,
-    bounded: bool,
-}
-
-impl Git {
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(&self.program);
-        // After whatever the environment already configures this way
-        let first: usize = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|count| count.parse().ok())
-            .unwrap_or(0);
-        let settings = [
-            ("commit.gpgSign", "false"),
-            ("push.gpgSign", "false"),
-            ("core.hooksPath", "/dev/null"),
-            ("core.autocrlf", "false"),
-            ("core.safecrlf", "false"),
-        ];
-        command.env("GIT_CONFIG_COUNT", (first + settings.len()).to_string());
-        for (index, (key, value)) in (first..).zip(settings) {
-            command
-                .env(format!("GIT_CONFIG_KEY_{index}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
-        }
-        for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
-            command.env_remove(variable);
-        }
-        command.args(args);
-        if self.work.is_dir() {
-            command.current_dir(&self.work);
-        }
-        if self.bounded {
-            // Git and ssh prompt on /dev/tty, which belongs to Codex by then.
-            command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
-        }
-        command
-    }
-
-    fn succeeds(&self, args: &[&str]) -> Result<bool> {
-        Ok(self.command(args).output()?.status.success())
-    }
-
-    fn output(&self, args: &[&str]) -> Result<String> {
-        command::checked_output(self.command(args), args)
-    }
-
-    fn run(&self, args: &[&str]) -> Result<()> {
-        self.output(args).map(drop)
-    }
-
-    /// For the commands that reach the remote.
-    fn transfer(&self, args: &[&str]) -> Result<()> {
-        let mut command = self.command(args);
-        if self.bounded && std::env::var_os("GIT_SSH").is_none() {
-            let ssh = std::env::var("GIT_SSH_COMMAND")
-                .or_else(|_| self.output(&["config", "core.sshCommand"]))
-                .unwrap_or_else(|_| "ssh".to_owned());
-            command.env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
-        }
-        command::checked_output(command, args).map(drop)
-    }
-
-    fn commit(&self, message: &str) -> Result<()> {
-        let args = ["commit", "--quiet", "-m", message];
-        let mut command = self.command(&args);
-        for (role, name, email) in [
-            ("GIT_AUTHOR_IDENT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"),
-            (
-                "GIT_COMMITTER_IDENT",
-                "GIT_COMMITTER_NAME",
-                "GIT_COMMITTER_EMAIL",
-            ),
-        ] {
-            if !self.succeeds(&["var", role])? {
-                command
-                    .env(name, "Codexify")
-                    .env(email, "codexify@localhost");
-            }
-        }
-        command::checked_output(command, &args).map(drop)
-    }
-}
-
-fn push_repo(
-    paths: &Paths,
-    config: &BackupConfig,
-    snapshot: &Path,
-    left_out: &[String],
-    bounded: bool,
-) -> Result<()> {
-    let git = prepare_repo(paths, &config.target, true, bounded)?;
+fn push_repo(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: bool) -> Result<()> {
+    let git = prepare_repo(source.paths, &config.target, true, bounded)?;
+    let destination = git.work().join("codex");
     if git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
-        let published = git.output(&["ls-tree", "-r", "--name-only", "-z", "HEAD:codex"]);
-        let published = published.unwrap_or_default();
-        record_exposed(paths, published.split('\0').map(str::to_owned), left_out);
+        // Every name in the history, then the current ones, for what came in
+        // with a merge
+        let mut published = git.bytes(&[
+            "log",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            "--",
+            "codex",
+        ])?;
+        published.push(0);
+        published.extend(git.bytes(&["ls-files", "-z", "--", "codex"])?);
+        source.record_exposed(
+            published.split(|byte| *byte == 0).filter_map(|name| {
+                Some(
+                    String::from_utf8_lossy(name)
+                        .strip_prefix("codex/")?
+                        .to_owned(),
+                )
+            }),
+            |directory| read_rule_file(&destination.join(directory).join(RULE_FILE)),
+        )?;
     }
-    let destination = git.work.join("codex");
     if destination.exists() {
         fs::remove_dir_all(&destination)?;
     }
@@ -821,7 +732,7 @@ fn push_repo(
 
 fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
     let git = prepare_repo(paths, &config.target, false, false)?;
-    let source = git.work.join("codex");
+    let source = git.work().join("codex");
     if !source
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
@@ -834,18 +745,18 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
 /// Bring the cache to the state of the remote, whatever an earlier run left in
 /// it: the watchdog may have killed that one at any point.
 fn prepare_repo(paths: &Paths, target: &str, for_push: bool, bounded: bool) -> Result<Git> {
-    let git = Git {
-        program: command::find("git").context("git was not found in PATH")?,
-        work: paths.state.join("backup-repo"),
+    let git = Git::new(
+        command::find("git").context("git was not found in PATH")?,
+        paths.state.join("backup-repo"),
         bounded,
-    };
-    if git.work.join(".git").is_dir() {
-        remove_stale_locks(&git.work.join(".git"));
+    );
+    if git.work().join(".git").is_dir() {
+        remove_stale_locks(&git.work().join(".git"));
         if git
             .output(&["remote", "get-url", "origin"])
             .is_ok_and(|remote| remote == target)
         {
-            keep_bytes_and_privacy(&git.work)?;
+            keep_bytes_and_privacy(git.work())?;
             git.transfer(&["fetch", "--prune", "origin"])?;
             let branch = git.output(&["symbolic-ref", "--short", "HEAD"])?;
             let remote_ref = format!("refs/remotes/origin/{branch}");
@@ -873,12 +784,12 @@ fn prepare_repo(paths: &Paths, target: &str, for_push: bool, bounded: bool) -> R
             }
             // Killed during the clone, before HEAD followed the remote's branch
         }
-        fs::remove_dir_all(&git.work)?;
+        fs::remove_dir_all(git.work())?;
     }
     fs::create_dir_all(&paths.state)?;
-    let work = git.work.to_string_lossy().into_owned();
+    let work = git.work().to_string_lossy().into_owned();
     git.transfer(&["clone", "--no-checkout", "--", target, &work])?;
-    keep_bytes_and_privacy(&git.work)?;
+    keep_bytes_and_privacy(git.work())?;
     if git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
         git.run(&["reset", "--hard", "--quiet"])?;
     }
@@ -919,12 +830,7 @@ fn remove_stale_locks(git_directory: &Path) {
     }
 }
 
-fn push_gist(
-    paths: &Paths,
-    config: &BackupConfig,
-    snapshot: &Path,
-    left_out: &[String],
-) -> Result<()> {
+fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path) -> Result<()> {
     let gh = command::find("gh").context("gh was not found in PATH")?;
     let mut files = Map::new();
     let mut manifest = BTreeMap::new();
@@ -971,7 +877,18 @@ fn push_gist(
     if let Some(manifest_file) = existing.pointer("/files/codexify-manifest.json") {
         let old_manifest: BTreeMap<String, String> =
             serde_json::from_str(&gist_file_content(manifest_file)?)?;
-        record_exposed(paths, old_manifest.values().cloned(), left_out);
+        source.record_exposed(old_manifest.values().cloned(), |directory| {
+            let path = directory
+                .join(RULE_FILE)
+                .to_string_lossy()
+                .replace('\\', "/");
+            old_manifest
+                .iter()
+                .find(|(_, relative)| **relative == path)
+                .and_then(|(flat, _)| existing["files"].get(flat))
+                .map(|file| hex_decode(&gist_file_content(file)?))
+                .transpose()
+        })?;
         for old_name in old_manifest.keys() {
             if !files.contains_key(old_name) {
                 files.insert(old_name.clone(), Value::Null);
@@ -1096,8 +1013,7 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     }
     let mut local: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
     // Never backed up, so a restore neither deletes nor replaces them
-    let files: Vec<_> = local.iter().cloned().collect();
-    for file in ignored_files(&paths.codex, &files)?.files {
+    for file in Source::read(paths)?.excluded {
         local.remove(&file);
         remote.remove(&file);
     }

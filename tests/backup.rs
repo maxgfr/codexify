@@ -1,0 +1,565 @@
+//! What a backup publishes and what a restore leaves, against a local bare
+//! repository and a fake `gh`. Nothing here reads the developer's home.
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Backend {
+    Repo,
+    Gist,
+}
+
+const BACKENDS: [Backend; 2] = [Backend::Repo, Backend::Gist];
+
+struct World {
+    temp: tempfile::TempDir,
+    home: PathBuf,
+    codex: PathBuf,
+    state: PathBuf,
+    bin: PathBuf,
+    backend: Backend,
+}
+
+impl World {
+    /// A home with a configured, empty backup.
+    fn new(backend: Backend) -> Self {
+        let world = Self::unconfigured(backend);
+        world.configure();
+        world
+    }
+
+    fn unconfigured(backend: Backend) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let world = Self {
+            codex: home.join(".codex"),
+            state: home.join(".codexify"),
+            home,
+            bin,
+            temp,
+            backend,
+        };
+        world.git_config("");
+        world
+    }
+
+    fn configure(&self) {
+        match self.backend {
+            Backend::Repo => {
+                let remote = self.remote();
+                self.git(
+                    self.temp.path(),
+                    &["init", "--quiet", "--bare", text(&remote)],
+                );
+                self.ok(&["backup", "init", "repo", text(&remote)]);
+            }
+            Backend::Gist => {
+                self.write_gist(&json!({"public": false, "files": {}}));
+                self.script(
+                    "gh",
+                    &format!(
+                        "if [ \"$2\" = --method ]; then /bin/cat > '{}'; else /bin/cat '{}'; fi",
+                        self.temp.path().join("request.json").display(),
+                        self.temp.path().join("gist.json").display()
+                    ),
+                );
+                self.ok(&["backup", "init", "gist", "abc"]);
+            }
+        }
+    }
+
+    fn remote(&self) -> PathBuf {
+        self.temp.path().join("remote.git")
+    }
+
+    fn git_config(&self, more: &str) {
+        let identity = "[user]\n\tname = Test\n\temail = test@example.invalid\n";
+        fs::write(self.home.join(".gitconfig"), format!("{identity}{more}")).unwrap();
+    }
+
+    /// Rules of the user for every repository.
+    fn global_rules(&self, rules: &str) {
+        let path = self.home.join("global-ignore");
+        fs::write(&path, rules).unwrap();
+        self.git_config(&format!("[core]\n\texcludesFile = {}\n", path.display()));
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        let path = self.bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn environment(&self, command: &mut Command) {
+        command
+            .env("HOME", &self.home)
+            .env("CODEX_HOME", &self.codex)
+            .env("CODEXIFY_STATE_DIR", &self.state)
+            .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codexify"));
+        self.environment(&mut command);
+        command.args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let output = self.command(args).output().unwrap();
+        if output.status.success() && args.starts_with(&["backup", "push"]) {
+            self.apply_request();
+        }
+        (output.status.success(), said(&output))
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let (success, said) = self.run(args);
+        assert!(success, "{:?} {args:?} failed:\n{said}", self.backend);
+        said
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let (success, said) = self.run(args);
+        assert!(!success, "{:?} {args:?} succeeded:\n{said}", self.backend);
+        said
+    }
+
+    fn git(&self, directory: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        self.environment(&mut command);
+        let output = command.args(args).current_dir(directory).output().unwrap();
+        assert!(output.status.success(), "git {args:?}:\n{}", said(&output));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Change the backup as another version, or another machine, would.
+    fn edit_remote(&self, edit: impl Fn(&Path)) {
+        assert_eq!(self.backend, Backend::Repo);
+        let work = tempfile::tempdir_in(self.temp.path()).unwrap();
+        self.git(
+            work.path(),
+            &["clone", "--quiet", text(&self.remote()), "work"],
+        );
+        let work = work.path().join("work");
+        fs::create_dir_all(work.join("codex")).unwrap();
+        edit(&work.join("codex"));
+        self.git(&work, &["add", "--all", "--force"]);
+        self.git(
+            &work,
+            &[
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "change",
+            ],
+        );
+        self.git(&work, &["push", "--quiet", "origin", "HEAD"]);
+    }
+
+    fn write_gist(&self, content: &Value) {
+        fs::write(
+            self.temp.path().join("gist.json"),
+            serde_json::to_vec(content).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn gist(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.temp.path().join("gist.json")).unwrap()).unwrap()
+    }
+
+    /// Do to the fake gist what GitHub does with a PATCH.
+    fn apply_request(&self) {
+        let request = self.temp.path().join("request.json");
+        let Ok(raw) = fs::read(&request) else {
+            return;
+        };
+        fs::remove_file(request).unwrap();
+        let patch: Value = serde_json::from_slice(&raw).unwrap();
+        let mut gist = self.gist();
+        let files = gist["files"].as_object_mut().unwrap();
+        for (name, content) in patch["files"].as_object().unwrap() {
+            if content.is_null() {
+                files.remove(name);
+            } else {
+                files.insert(name.clone(), content.clone());
+            }
+        }
+        self.write_gist(&gist);
+    }
+
+    /// Publish a file behind Codexify's back, as versions before 0.5.1 did.
+    fn publish_as_before(&self, name: &str, content: &str) {
+        match self.backend {
+            Backend::Repo => self.edit_remote(|codex| write(&codex.join(name), content)),
+            Backend::Gist => {
+                let hex = |text: &str| {
+                    text.bytes()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                };
+                let mut gist = self.gist();
+                let mut manifest: BTreeMap<String, String> = gist["files"]
+                    .get("codexify-manifest.json")
+                    .map(|file| serde_json::from_str(file["content"].as_str().unwrap()).unwrap())
+                    .unwrap_or_default();
+                let flat = format!("codexify-{}", hex(name));
+                manifest.insert(flat.clone(), name.to_owned());
+                gist["files"][flat] = json!({"content": hex(content)});
+                gist["files"]["codexify-manifest.json"] =
+                    json!({"content": serde_json::to_string(&manifest).unwrap()});
+                self.write_gist(&gist);
+            }
+        }
+    }
+
+    /// The names in the current version of the backup.
+    fn published(&self) -> BTreeSet<String> {
+        match self.backend {
+            Backend::Repo => self
+                .git(
+                    &self.remote(),
+                    &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+                )
+                .split_terminator('\0')
+                .map(|name| name.strip_prefix("codex/").unwrap_or(name).to_owned())
+                .collect(),
+            Backend::Gist => {
+                let gist = self.gist();
+                let manifest = gist["files"]["codexify-manifest.json"]["content"]
+                    .as_str()
+                    .unwrap_or("{}");
+                serde_json::from_str::<BTreeMap<String, String>>(manifest)
+                    .unwrap()
+                    .into_values()
+                    .collect()
+            }
+        }
+    }
+
+    fn put(&self, name: &str, content: &str) {
+        write(&self.codex.join(name), content);
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.codex.join(name)).ok()
+    }
+
+    fn ignores_case(&self) -> bool {
+        fs::write(self.home.join("probe"), "").unwrap();
+        self.home.join("PROBE").exists()
+    }
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn write(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+const PUSH: &[&str] = &["backup", "push"];
+const PULL: &[&str] = &["backup", "pull", "--yes"];
+
+#[test]
+fn every_rule_that_git_applies_here_counts() {
+    // FR-006 only the .gitignore files inside skills/ and the global one did.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.global_rules("*.global\nsub/anchored\n");
+        world.put(".gitignore", "skills/home/.env\n*.key\n!*.global\n");
+        world.put("skills/home/.env", "local 1");
+        world.put("skills/home/a.key", "local 2");
+        // A skill installed with `git clone`
+        world.put("skills/exclude/.env", "local 3");
+        world.put("skills/exclude/SKILL.md", "skill");
+        world.git(&world.codex.join("skills/exclude"), &["init", "--quiet"]);
+        world.put("skills/exclude/.git/info/exclude", "# local\n.env\n");
+        // The same with rules of its own in its configuration
+        world.put("skills/configured/.env", "local 4");
+        world.put("skills/configured/notes.md", "skill");
+        let configured = world.codex.join("skills/configured");
+        world.git(
+            &configured,
+            &[
+                "init",
+                "--quiet",
+                "--separate-git-dir",
+                "../../../elsewhere.git",
+            ],
+        );
+        write(&world.home.join("rules"), ".env\n");
+        world.git(&configured, &["config", "core.excludesFile", "~/rules"]);
+        // No rule of its own, but a global one means something else in it, and
+        // it does not see that another one is taken back here
+        world.git(&world.codex, &["init", "--quiet", "skills/plain"]);
+        world.put("skills/plain/both.global", "local 7");
+        world.put("skills/plain/sub/anchored", "local 8");
+        // One copied out of the repository it was a submodule of
+        world.put("skills/copied/.git", "gitdir: ../nowhere\n");
+        world.put("skills/copied/SKILL.md", "skill");
+        // A name that begins with a space, and an accent
+        world.put("skills/ odd/.gitignore", " lead\ndonnées/\n");
+        world.put("skills/ odd/ lead", "local 5");
+        world.put("skills/ odd/données/é", "local 6");
+        world.put("AGENTS.md", "# Agents");
+
+        let pushed = world.ok(PUSH);
+        let expected = [
+            "AGENTS.md",
+            "skills/ odd/.gitignore",
+            "skills/configured/notes.md",
+            "skills/copied/SKILL.md",
+            "skills/exclude/SKILL.md",
+        ];
+        assert_eq!(
+            world.published(),
+            expected.map(str::to_owned).into(),
+            "{backend:?}"
+        );
+        let excluded = [
+            "skills/home/.env",
+            "skills/home/a.key",
+            "skills/exclude/.env",
+            "skills/configured/.env",
+            "skills/ odd/ lead",
+            "skills/ odd/données/é",
+            "skills/plain/both.global",
+            "skills/plain/sub/anchored",
+        ];
+        for name in [
+            "skills/home",
+            "skills/exclude/.env",
+            "skills/configured/.env",
+            "skills/ odd/ lead",
+            "skills/ odd/données",
+        ] {
+            assert!(pushed.contains(&format!("  {name}\n")), "{name}:\n{pushed}");
+        }
+
+        // Nor does a restore write over them, even when the backup has them
+        for name in excluded {
+            world.publish_as_before(name, "from the backup");
+        }
+        world.ok(PULL);
+        for (index, name) in excluded.iter().enumerate() {
+            assert_eq!(world.read(name).unwrap(), format!("local {}", index + 1));
+        }
+    }
+}
+
+#[test]
+fn a_codex_home_linked_from_a_checkout_follows_the_rules_of_that_checkout() {
+    // FR-006 the rules above a linked folder are not in it.
+    for backend in BACKENDS {
+        for whole in ["", "/nested/codex/\n", "nested\n", "/nested/*\n"] {
+            let mut world = World::unconfigured(backend);
+            let dotfiles = world.home.join("dotfiles");
+            let real = dotfiles.join("nested/codex");
+            fs::create_dir_all(&real).unwrap();
+            fs::remove_dir(&world.codex).unwrap();
+            std::os::unix::fs::symlink(&real, &world.codex).unwrap();
+            world.git(&dotfiles, &["init", "--quiet"]);
+            write(
+                &dotfiles.join(".gitignore"),
+                &format!("*.key\n{whole}nested/codex/skills/x/.env\n"),
+            );
+            write(&dotfiles.join("nested/.gitignore"), "/codex/rules/local\n");
+            write(&dotfiles.join(".git/info/exclude"), "*.private\n");
+            world.codex = world.home.join(".codex");
+            world.configure();
+            world.put("AGENTS.md", "# Agents");
+            world.put("skills/x/SKILL.md", "skill");
+            for name in [
+                "skills/x/.env",
+                "a.config.toml.key",
+                "rules/local",
+                "skills/x/b.key",
+            ] {
+                world.put(name, "local");
+            }
+            world.put("skills/x/c.private", "local");
+            world.ok(PUSH);
+            // A checkout that ignores the whole folder does not stop the backup
+            // of what the user linked there; its other rules still count.
+            assert_eq!(
+                world.published(),
+                ["AGENTS.md", "skills/x/SKILL.md"].map(str::to_owned).into(),
+                "{backend:?} {whole:?}"
+            );
+            world.ok(PULL);
+            assert_eq!(world.read("skills/x/.env").unwrap(), "local");
+            assert_eq!(world.read("skills/x/c.private").unwrap(), "local");
+        }
+    }
+}
+
+#[test]
+fn an_ignore_file_counts_whatever_the_case_of_its_name() {
+    // FR-006 git opens `.gitignore`, which is `.GITIGNORE` on macOS.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        if !world.ignores_case() {
+            return;
+        }
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.env", "first");
+        world.ok(PUSH);
+        world.put("skills/x/.GITIGNORE", ".env\n");
+        world.put("skills/x/.env", "second");
+        let pushed = world.ok(PUSH);
+        assert!(pushed.contains("WARNING"), "{pushed}");
+        assert!(
+            !world.published().contains("skills/x/.env"),
+            "{backend:?} {:?}",
+            world.published()
+        );
+        if backend == Backend::Repo {
+            let history = world.git(&world.remote(), &["log", "--all", "-p"]);
+            assert!(!history.contains("second"), "{history}");
+        }
+        // And a restore neither replaces the rules nor the file
+        world.ok(PULL);
+        assert_eq!(world.read("skills/x/.env").unwrap(), "second");
+        assert_eq!(world.read("skills/x/.gitignore").unwrap(), ".env\n");
+    }
+}
+
+#[test]
+fn a_push_stops_when_git_cannot_tell_what_is_ignored() {
+    // FR-006 without git, a gist got the files that a global rule excludes.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.global_rules(".env\n");
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.env", "local");
+        for (path, said) in [
+            (format!("{}:/nowhere", world.bin.display()), "Install git"),
+            (
+                format!("{}/broken:{}", world.bin.display(), world.bin.display()),
+                "git",
+            ),
+        ] {
+            fs::create_dir_all(world.bin.join("broken")).unwrap();
+            world.script("broken/git", "exit 3");
+            let output = world.command(PUSH).env("PATH", path).output().unwrap();
+            assert!(!output.status.success(), "{backend:?}");
+            let message = self::said(&output);
+            assert!(message.contains(said), "{backend:?} {message}");
+            assert!(!world.temp.path().join("request.json").exists());
+        }
+        // Nor when it cannot read a rule
+        let rules = world.home.join("global-ignore");
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o000)).unwrap();
+        let message = world.fails(PUSH);
+        assert!(message.contains("make it readable"), "{message}");
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o644)).unwrap();
+        // Nor when the checkout of a skill is damaged
+        world.git(&world.codex.join("skills/x"), &["init", "--quiet"]);
+        world.put("skills/x/.git/config", "[broken\n");
+        let message = world.fails(PUSH);
+        assert!(message.contains("skills/x"), "{message}");
+        world.put("skills/x/.git/config", "");
+        world.ok(PUSH);
+        assert_eq!(world.published(), ["AGENTS.md".to_owned()].into());
+    }
+}
+
+#[test]
+fn an_exposed_file_is_reported_after_it_was_deleted_here() {
+    // FR-006 only the ignored files still on this machine were looked for.
+    for backend in BACKENDS {
+        // With the rule that is here, and with one that only the backup has
+        for local_rule in [true, false] {
+            let world = World::new(backend);
+            world.put("AGENTS.md", "# Agents");
+            world.ok(PUSH);
+            world.publish_as_before("skills/x/.env", "exposed");
+            world.publish_as_before("skills/x/.gitignore", ".env\n");
+            if local_rule {
+                world.put("skills/x/.gitignore", ".env\n");
+            }
+            let pushed = world.ok(PUSH);
+            assert!(!world.published().contains("skills/x/.env"));
+            for said in [
+                pushed,
+                world.ok(&["backup", "status"]),
+                world.run(&["doctor"]).1,
+            ] {
+                assert!(said.contains("history"), "{backend:?} {local_rule} {said}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exposed_file_is_reported_when_only_the_history_has_it() {
+    // FR-006 the version before the last one is as public as the last one.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# Agents");
+    world.put("skills/x/.gitignore", ".env\n");
+    world.ok(PUSH);
+    world.publish_as_before("skills/x/.env", "exposed");
+    // A file where there is a folder now
+    world.publish_as_before("skills/y", "file");
+    world.edit_remote(|codex| {
+        fs::remove_file(codex.join("skills/x/.env")).unwrap();
+        fs::remove_file(codex.join("skills/y")).unwrap();
+    });
+    world.put("skills/y/SKILL.md", "folder");
+    let pushed = world.ok(PUSH);
+    assert!(
+        pushed.contains("WARNING") && pushed.contains("  skills/x/.env\n"),
+        "{pushed}"
+    );
+    assert!(!pushed.contains("skills/y"), "{pushed}");
+}
+
+#[test]
+fn ignored_files_alone_in_nested_folders_do_not_stop_a_push() {
+    // FR-006 git lists such a folder once more for each level.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put(".gitignore", "*.log\n");
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/a/b/test.log", "local");
+        world.put("skills/a/b/c/d/deep.log", "local");
+        let pushed = world.ok(PUSH);
+        assert!(pushed.contains("  skills\n"), "{pushed}");
+        assert_eq!(world.published(), ["AGENTS.md".to_owned()].into());
+        world.ok(PULL);
+        assert_eq!(world.read("skills/a/b/test.log").unwrap(), "local");
+    }
+}

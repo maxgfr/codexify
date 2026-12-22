@@ -9,6 +9,7 @@
 - `src/notify.rs` owns terminal/OS notification delivery and the managed `PermissionRequest` hook.
 - `src/caffeine.rs` and `src/launcher.rs` own child lifetime and keep-awake behavior.
 - `src/backup.rs` owns the global allow-list, portability transform, secret gate, Git/gist transports, restore diff, and automation hook.
+- `src/exclusions.rs` answers what the user's git excludes; push, restore, and the report of exposed files all ask it. `src/git.rs` runs Git for both.
 - `src/doctor.rs` reports state without changing it.
 - Project synchronization is always delegated to the installed `conforme` binary.
 
@@ -27,7 +28,8 @@
 11. Backup automation is best-effort and bounded; it may never block Codex startup.
 12. `purge` detaches integrations before deleting `~/.codexify`.
 13. No required runtime script may live only on a developer machine. Callbacks are internal binary subcommands.
-14. The backup cache is only ever driven through `Git` in `src/backup.rs`: bytes stored as they are, none of the user's signing or hooks, no prompt when bounded. Ignore rules do count: what git ignores is never published, never touched by a restore, and always named (`ignored_files`). A run may be killed at any point, so the next one must recover by itself.
+14. Backup Git commands only ever run through `Git` in `src/git.rs`: bytes stored as they are, none of the user's signing or hooks, no prompt when bounded. A run may be killed at any point, so the next one must recover by itself.
+15. What git excludes is never published, never touched by a restore, and always named. `src/exclusions.rs` is the only place that decides it; when git cannot answer, stop.
 
 ## Changing behavior
 

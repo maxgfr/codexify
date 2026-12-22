@@ -57,7 +57,13 @@ pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<Strin
 /// Run `command` and return its output. `args` name it in an error: only the
 /// first one, as the others may hold a credential-bearing URL. Backup transports
 /// may be called from a JSON hook, so their progress stays out of stdout.
-pub fn checked_output(mut command: Command, args: &[&str]) -> Result<String> {
+pub fn checked_output(command: Command, args: &[&str]) -> Result<String> {
+    let output = checked_bytes(command, args)?;
+    Ok(String::from_utf8_lossy(&output).trim().to_owned())
+}
+
+/// The same, with the output as it is: a file name may begin with a space.
+pub fn checked_bytes(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
     let program = command.get_program().to_string_lossy().into_owned();
     let result = command
         .output()
@@ -69,7 +75,7 @@ pub fn checked_output(mut command: Command, args: &[&str]) -> Result<String> {
             exit_code(result.status)
         );
     }
-    Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+    Ok(result.stdout)
 }
 
 pub fn exit_code(status: ExitStatus) -> i32 {

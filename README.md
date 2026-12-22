@@ -118,9 +118,15 @@ On macOS, Codexify wraps the child in `caffeinate`; on Linux it uses `systemd-in
 
 Backups use a strict allow-list: `AGENTS.md`, `config.toml`, `*.config.toml`, `hooks.json`, and files under `hooks/`, `rules/`, and `skills/`. Left out of those folders: the skills Codex installs itself (`skills/.system`), `node_modules`, and the `.git` of a skill that is a checkout; a restore does not touch them either. Executable scripts stay executable.
 
-What a `.gitignore` excludes stays on this machine: a skill's own rules and your global ones both count, so a `.env`, a data folder, or a virtualenv is never published, and a restore neither deletes nor replaces it. `codexify backup push` lists what it left out, and `codexify backup status` shows it after an automatic push. The cost: an ignored `dist/` does not reach your other machines. To back one up, un-ignore it in that skill's `.gitignore` (`!dist/`).
+What git excludes stays on this machine, so a `.env`, a data folder, or a virtualenv is never published, and a restore neither deletes nor replaces it. All the rules that apply to a file count:
 
-If an earlier version published an ignored file, the next push removes it from the current version and `status` and `doctor` say so. The history of the repository or gist still has it: change every secret in it, and to erase it delete that remote and run `codexify backup init` with a new one.
+- a `.gitignore` in the Codex home or in a skill, and your global rules;
+- `.git/info/exclude` and `core.excludesFile` of a skill that is a checkout;
+- when the Codex home is linked into a checkout, such as your dotfiles, the rules of that one too. If it ignores the Codex home as a whole, that rule is set aside, since you asked for a backup, and its other rules still apply.
+
+`codexify backup push` lists what it left out, and `codexify backup status` shows it after an automatic push. The cost: an ignored `dist/` does not reach your other machines. To back one up, un-ignore it in the `.gitignore` next to it (`!dist/`). Git gives the answer, for a gist too: when it is missing or fails, push and pull stop and say what to do.
+
+If an earlier version published an ignored file, the next push removes it from the current version and `status` and `doctor` say so, even when the file is gone from this machine. The history of the repository or gist still has it: change every secret in it, and to erase it delete that remote and run `codexify backup init` with a new one.
 
 They never include `auth.json`, sessions, history, logs, memories, goals, SQLite databases, caches, Browser/Computer Use data, plugin downloads, or any other unlisted file.
 
