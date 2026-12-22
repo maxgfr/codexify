@@ -1,3 +1,4 @@
+use crate::backup::RestoreMode;
 use crate::fsutil::{atomic_write, read_or_empty};
 use crate::paths::Paths;
 use anyhow::{Context, Result};
@@ -34,14 +35,25 @@ pub struct ManagedState {
 }
 
 /// What an interrupted restore must know to finish.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Restoring {
+    /// The next run goes on in this mode, whatever it is asked otherwise. One
+    /// that is not known deletes nothing.
+    #[serde(default = "additive")]
+    pub mode: RestoreMode,
+    /// The files it writes to before it moves them in place, in the Codex home
+    #[serde(default)]
+    pub temporary: Vec<String>,
     /// Notifications were on, and are detached meanwhile
     #[serde(default)]
     pub notifications: bool,
     /// Files that git excluded, which a half replaced `.gitignore` may not say
     #[serde(default)]
     pub excluded: BTreeSet<String>,
+}
+
+fn additive() -> RestoreMode {
+    RestoreMode::Additive
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

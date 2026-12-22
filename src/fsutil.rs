@@ -1,12 +1,17 @@
 use anyhow::{Context, Result};
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The start of the name of a file that is being written. A run that is killed
-/// leaves it behind.
-pub const TEMPORARY_PREFIX: &str = ".codexify-tmp-";
+/// A name that no other file has.
+pub fn temporary_name() -> Result<String> {
+    let mut hasher = std::hash::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
+    Ok(format!(".codexify-tmp-{:016x}", hasher.finish()))
+}
 
 pub fn read_or_empty(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
@@ -56,6 +61,17 @@ pub fn ensure_replaceable(path: &Path) -> Result<Option<fs::Metadata>> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
+    atomic_write_through(path, bytes, state_dir, None)
+}
+
+/// `atomic_write` through the file `temporary`, for a caller that must know what
+/// is left when it is killed.
+pub fn atomic_write_through(
+    path: &Path,
+    bytes: &[u8],
+    state_dir: &Path,
+    temporary: Option<&Path>,
+) -> Result<()> {
     if path.is_file() && fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(());
     }
@@ -66,10 +82,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
     }
     backup_before_write(path, state_dir)?;
     let parent = path.parent().context("target has no parent directory")?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(TEMPORARY_PREFIX)
-        .tempfile_in(parent)
-        .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
+    let mut builder = tempfile::Builder::new();
+    let temp = match temporary {
+        Some(file) => builder
+            .prefix(file.file_name().context("no name for a temporary file")?)
+            .rand_bytes(0)
+            .tempfile_in(file.parent().unwrap_or(parent)),
+        None => builder.prefix(".codexify-tmp-").tempfile_in(parent),
+    };
+    let mut temp =
+        temp.with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
     temp.as_file_mut().write_all(bytes)?;
     if let Some(metadata) = metadata {
         temp.as_file().set_permissions(metadata.permissions())?;

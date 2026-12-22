@@ -2,7 +2,9 @@ use crate::command;
 use crate::exclusions::{
     Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, same_file, topmost,
 };
-use crate::fsutil::{TEMPORARY_PREFIX, atomic_write, backup_before_write, read_or_empty};
+use crate::fsutil::{
+    atomic_write, atomic_write_through, backup_before_write, read_or_empty, temporary_name,
+};
 use crate::git::Git;
 use crate::hooks;
 use crate::notify;
@@ -38,6 +40,15 @@ pub enum Backend {
 pub enum RestoreMode {
     Mirror,
     Additive,
+}
+
+impl RestoreMode {
+    pub(crate) fn describe(&self) -> &'static str {
+        match self {
+            Self::Mirror => "mirror: files that the backup does not hold are deleted",
+            Self::Additive => "additive: nothing is deleted",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -291,8 +302,8 @@ pub fn status(paths: &Paths) -> Result<()> {
         }
         Err(_) => println!("not configured"),
     }
-    if state.restoring.is_some() {
-        println!("{INTERRUPTED}");
+    if let Some(restoring) = &state.restoring {
+        println!("{INTERRUPTED} ({})", restoring.mode.describe());
     }
     println!("auto = {}", state.backup_auto);
     println!("hooks = {}", state.backup_hooks);
@@ -498,8 +509,18 @@ impl<'a> Source<'a> {
 pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
     let mut config = BackupConfig::load(paths)?;
     let _lock = backup_lock(paths)?;
+    let interrupted = ManagedState::load(paths)?.restoring;
+    if let Some(interrupted) = &interrupted {
+        config.mode = interrupted.mode.clone();
+    }
     if additive_override {
         config.mode = RestoreMode::Additive;
+    }
+    if interrupted.is_some() {
+        println!(
+            "Finishing the interrupted restore ({}).",
+            config.mode.describe()
+        );
     }
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
@@ -587,13 +608,12 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
             .into_iter()
             .filter_entry(|entry| {
                 // A checkout's own history (stored as an empty submodule by the
-                // backup repository), installed dependencies, what an interrupted
-                // write left, and the skills Codex ships and updates itself.
+                // backup repository), installed dependencies, and the skills Codex
+                // ships and updates itself.
                 let name = entry.file_name();
                 // `.GIT` is one too on a file system that ignores case.
                 !name.eq_ignore_ascii_case(".git")
                     && name != "node_modules"
-                    && !name.to_string_lossy().starts_with(TEMPORARY_PREFIX)
                     && entry.path() != root.join("skills/.system")
             });
         for entry in entries {
@@ -1547,6 +1567,9 @@ fn local_spellings(root: &Path, local: &BTreeSet<PathBuf>, file: &Path) -> Vec<P
 
 fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
     let mut state = ManagedState::load(paths)?;
+    if let Some(interrupted) = &state.restoring {
+        remove_temporary_files(paths, interrupted)?;
+    }
     let plan = plan_restore(paths, snapshot, &mode, state.restoring.as_ref())?;
     let mut changes = Vec::new();
     for path in &plan.write {
@@ -1605,10 +1628,10 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     }
     // From here on, a run that is cut short is taken up by the next one
     let interrupted = state.restoring.take();
-    if interrupted.is_some() {
-        remove_temporary_files(&paths.codex)?;
-    }
+    let temporary = temporary_files(paths, &plan.write)?;
     let restoring = Restoring {
+        mode,
+        temporary: temporary.values().cloned().collect(),
         notifications: state.notifications_enabled
             || interrupted.is_some_and(|earlier| earlier.notifications),
         excluded: plan.excluded,
@@ -1625,7 +1648,8 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         let target = paths.codex.join(path);
         let bytes = fs::read(snapshot.join(path))?;
         let restored = decode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
-        atomic_write(&target, &restored, &paths.state)?;
+        let temporary = paths.codex.join(&temporary[path]);
+        atomic_write_through(&target, &restored, &paths.state, Some(&temporary))?;
         if lacks_executable_bit(paths, snapshot, path) {
             make_executable(&target)?;
         }
@@ -1640,6 +1664,7 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
 
 /// Attach what a restore detached, and forget about it.
 fn finish_restore(paths: &Paths, restoring: &Restoring) -> Result<()> {
+    remove_temporary_files(paths, restoring)?;
     let executable = std::env::current_exe()?;
     if restoring.notifications {
         notify::on(paths, &executable)?;
@@ -1652,20 +1677,41 @@ fn finish_restore(paths: &Paths, restoring: &Restoring) -> Result<()> {
     state.save(paths)
 }
 
-/// What `atomic_write` leaves next to a file when it is killed.
-fn remove_temporary_files(root: &Path) -> Result<()> {
-    for directory in ["", "hooks", "rules", "skills"] {
-        let depth = if directory.is_empty() { 1 } else { usize::MAX };
-        let base = root.join(directory);
-        if !base.symlink_metadata().is_ok_and(|meta| meta.is_dir()) && !directory.is_empty() {
-            continue;
-        }
-        for entry in WalkDir::new(base).max_depth(depth) {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy();
-            if entry.file_type().is_file() && name.starts_with(TEMPORARY_PREFIX) {
-                fs::remove_file(entry.path())?;
+/// A name for each of `files` while it is written, in the Codex home. They are
+/// noted before any is made, so that a restore that is killed leaves nothing
+/// unknown behind.
+fn temporary_files(paths: &Paths, files: &[PathBuf]) -> Result<BTreeMap<PathBuf, String>> {
+    let name = temporary_name()?;
+    files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            // Next to the file, or above if that cannot be noted as text
+            let temporary = file
+                .ancestors()
+                .skip(1)
+                .find_map(|directory| {
+                    directory
+                        .join(format!("{name}-{index}"))
+                        .to_str()
+                        .map(str::to_owned)
+                })
+                .context("no place for a temporary file")?;
+            if paths.codex.join(&temporary).symlink_metadata().is_ok() {
+                bail!("a temporary file is in the way: {temporary}");
             }
+            Ok((file.clone(), temporary))
+        })
+        .collect()
+}
+
+/// Those that a killed restore left, and no other file, whatever its name.
+fn remove_temporary_files(paths: &Paths, restoring: &Restoring) -> Result<()> {
+    for name in &restoring.temporary {
+        let file = paths.codex.join(safe_relative(name)?);
+        if file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            fs::remove_file(&file)
+                .with_context(|| format!("cannot delete the temporary file {}", file.display()))?;
         }
     }
     Ok(())

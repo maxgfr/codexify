@@ -1199,6 +1199,92 @@ fn an_exposed_file_is_reported_when_only_an_earlier_version_of_the_gist_has_it()
     fs::rename(&away, &commits).unwrap();
 }
 
+/// Restore in a way that fails halfway, at a folder that cannot be written.
+fn interrupt(world: &World, args: &[&str], folder: &str) {
+    let folder = world.codex.join(folder);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    world.fails(args);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn an_interrupted_restore_goes_on_as_it_began() {
+    // FR-006 an additive one was finished by a mirror, which deletes.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/z/file", "backup");
+        world.ok(PUSH);
+        world.put("skills/z/file", "local");
+        world.put("skills/mine/file", "only here");
+        interrupt(
+            &world,
+            &["backup", "pull", "--yes", "--additive"],
+            "skills/z",
+        );
+        let status = world.ok(&["backup", "status"]);
+        world.ok(PULL);
+        assert_eq!(world.read("skills/z/file").as_deref(), Some("backup"));
+        assert_eq!(
+            world.read("skills/mine/file").as_deref(),
+            Some("only here"),
+            "{backend:?}"
+        );
+        assert!(status.contains("additive: nothing is deleted"), "{status}");
+        // Once it is finished, the next one is what it is asked to be
+        world.ok(PULL);
+        assert!(world.read("skills/mine/file").is_none());
+    }
+}
+
+#[test]
+fn an_interrupted_restore_deletes_no_file_but_its_own() {
+    // FR-006 every file with a name like those of Codexify was deleted.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/z/file", "backup");
+        world.ok(PUSH);
+        world.put("skills/z/file", "local");
+        world.put("skills/x/.gitignore", ".codexify-tmp-*\n");
+        world.put("skills/x/.codexify-tmp-notes", "ignored");
+        world.put("skills/y/.codexify-tmp-notes", "mine");
+        let additive = ["backup", "pull", "--yes", "--additive"];
+        interrupt(&world, &additive, "skills/z");
+        // What it was writing when it was killed
+        let state: Value =
+            serde_json::from_str(&fs::read_to_string(world.state.join("state.json")).unwrap())
+                .unwrap();
+        let left: Vec<_> = state["restoring"]["temporary"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        for name in &left {
+            world.put(name, "half");
+        }
+        world.ok(&additive);
+        assert_eq!(
+            world.read("skills/x/.codexify-tmp-notes").as_deref(),
+            Some("ignored"),
+            "{backend:?}"
+        );
+        assert_eq!(
+            world.read("skills/y/.codexify-tmp-notes").as_deref(),
+            Some("mine")
+        );
+        assert!(!left.is_empty());
+        for name in &left {
+            assert!(world.read(name).is_none(), "{name}");
+        }
+        // And one that is not ignored is backed up like any other
+        world.ok(PUSH);
+        assert!(world.published().contains("skills/y/.codexify-tmp-notes"));
+        assert!(!world.published().contains("skills/x/.codexify-tmp-notes"));
+    }
+}
+
 #[test]
 fn an_exposed_file_is_reported_when_its_rule_comes_late() {
     // FR-006 by then, it was neither here nor in the last version.
