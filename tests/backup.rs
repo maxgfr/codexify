@@ -1325,6 +1325,17 @@ impl World {
     /// Every file that a backup may hold, with its content.
     fn local_files(&self) -> BTreeMap<String, String> {
         let mut files = BTreeMap::new();
+        // What a killed restore was writing is its own
+        let state: Value = fs::read(self.state.join("state.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        let temporary = &state["restoring"]["temporary"];
+        let is_temporary = |name: &str| {
+            temporary
+                .as_array()
+                .is_some_and(|names| names.iter().any(|other| other == name))
+        };
         let mut folders = vec![self.codex.clone()];
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(folder).unwrap() {
@@ -1334,9 +1345,9 @@ impl World {
                     if name != ".git" {
                         folders.push(entry.path());
                     }
-                } else if !name.starts_with(".codexify-tmp-") {
+                } else if entry.file_type().unwrap().is_file() {
                     let relative = entry.path().strip_prefix(&self.codex).unwrap().to_owned();
-                    if relative != Path::new(".gitignore") {
+                    if relative != Path::new(".gitignore") && !is_temporary(text(&relative)) {
                         files.insert(
                             relative.to_str().unwrap().to_owned(),
                             fs::read_to_string(entry.path()).unwrap(),
@@ -1488,7 +1499,19 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
     world.configure();
     world.put("AGENTS.md", "# Agents");
     fs::create_dir_all(world.codex.join("skills/a")).unwrap();
-    world.git(&world.codex.join("skills/a"), &["init", "--quiet"]);
+    let checkout = world.codex.join("skills/a");
+    world.git(&checkout, &["init", "--quiet"]);
+    if random.below(2) == 0 {
+        world.git(&checkout, &["config", "core.excludesFile", "ignore.local"]);
+    }
+    if random.below(2) == 0 {
+        world.git(&checkout, &["config", "core.ignoreCase", "false"]);
+    }
+    // Git disregards it
+    let link = world.home.join("linked-rules");
+    write(&link, "!.env\n!*.log\n");
+    fs::create_dir_all(world.codex.join("skills/linked")).unwrap();
+    std::os::unix::fs::symlink(&link, world.codex.join("skills/linked/.gitignore")).unwrap();
     let hook = world.remote().join("hooks/pre-receive");
 
     let folders = [
@@ -1498,6 +1521,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         "skills/é",
         "hooks",
         "skills",
+        "skills/linked",
     ];
     let leaves = [
         "file",
@@ -1508,6 +1532,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         "data/b/two",
         "SKILL.md",
         "é.log",
+        ".codexify-tmp-mine",
     ];
     let rules = [
         ".env\n",
@@ -1519,6 +1544,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         "*\n!SKILL.md\n!.gitignore\n",
         "!.env\n",
         "é*\n",
+        "*.log\n!KEEP.LOG\n",
         "/linked/skills/b/\n",
         "",
     ];
@@ -1529,6 +1555,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         world.codex.join("skills/a/sub/.gitignore"),
         world.codex.join("skills/b/.gitignore"),
         world.codex.join("skills/a/.git/info/exclude"),
+        world.codex.join("skills/a/ignore.local"),
         world.home.join("global-ignore"),
     ];
     if around {
@@ -1540,6 +1567,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
     let mut known = 0;
     let mut published = BTreeSet::new();
     let mut interrupted = BTreeSet::new();
+    let mut deletes_nothing = false;
     let (mut pushes, mut pulls) = (0, 0);
     for step in 0..steps {
         let rules_now: Vec<_> = places
@@ -1651,8 +1679,12 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
                     0 => {
                         let delay = Duration::from_millis(random.below(400) as u64);
                         let start = Instant::now();
-                        kill(&world, PULL, || start.elapsed() > delay);
+                        let additive = random.below(2) == 0;
+                        let mut args = PULL.to_vec();
+                        args.extend(additive.then_some("--additive"));
+                        kill(&world, &args, || start.elapsed() > delay);
                         if world.is_restoring() {
+                            deletes_nothing |= additive;
                             interrupted.clone_from(&excluded);
                         }
                     }
@@ -1674,6 +1706,15 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
                         "{context}: lost {name}\n{said}"
                     );
                 }
+                if deletes_nothing {
+                    for name in before.keys() {
+                        assert!(
+                            world.codex.join(name).exists(),
+                            "{context}: deleted {name}\n{said}"
+                        );
+                    }
+                }
+                deletes_nothing &= world.is_restoring();
                 if success {
                     pulls += 1;
                     interrupted.clear();
