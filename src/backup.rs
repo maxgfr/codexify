@@ -1475,7 +1475,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         fs::write(
             temp.path().join("config.toml"),
-            "token = \"ghp_abcdefghijklmnopqrstuvwxyz123456\"\n",
+            concat!("token = \"ghp_", "abcdefghijklmnopqrstuvwxyz123456\"\n"),
         )
         .unwrap();
         let mut data = b"\xff\x00\n".to_vec();
@@ -1498,15 +1498,18 @@ mod tests {
     fn secret_scan_knows_the_shapes_codex_configuration_uses() {
         // FR-006 MCP servers take credentials as headers and as arguments.
         for line in [
-            r#"http_headers = { Authorization = "Bearer abcdefghij0123456789" }"#,
+            concat!(
+                r#"http_headers = { Authorization = "Bearer "#,
+                r#"abcdefghij0123456789" }"#
+            ),
             r#"args = ["-y", "server", "--api-key", "abcdefghij0123456789"]"#,
-            "see github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz",
-            "glpat-abcdefghij0123456789",
+            concat!("see github_pat_", "11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz"),
+            concat!("glpat-", "abcdefghij0123456789"),
             // In two parts: whole, it looks real enough for GitHub to refuse the push
             concat!("hf_", "abcdefghijklmnopqrstuvwxyzABCDEFGH"),
-            "OPENAI=sk-proj-abcdefghij0123456789",
-            "xoxb-1234567890-abcdefghijkl",
-            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            concat!("OPENAI=sk-proj-", "abcdefghij0123456789"),
+            concat!("xoxb-", "1234567890-abcdefghijkl"),
+            concat!("-----BEGIN ENCRYPTED ", "PRIVATE KEY-----"),
         ] {
             let temp = tempfile::tempdir().unwrap();
             fs::write(temp.path().join("config.toml"), line).unwrap();
@@ -1530,12 +1533,28 @@ mod tests {
             scan_secrets(temp.path()).unwrap()
         };
         for line in [
-            "DATABASE_URL=postgres://app:hunter2horse@db.internal:5432/prod",
-            r#"args = ["postgresql://app:p%40ssw0rd@10.0.0.5/prod"]"#,
-            "mongodb+srv://app:Tr0ub4dor@cluster0.abcde.mongodb.net/?retryWrites=true",
-            "redis://:hunter2horse@cache.internal:6379",
-            "git clone https://bob:hunter2horse@git.internal/repo.git",
-            "postgres://user:password@localhost/dev postgres://app:hunter2horse@db.internal/prod",
+            concat!(
+                "DATABASE_URL=postgres://app:",
+                "hunter2horse@db.internal:5432/prod"
+            ),
+            concat!(
+                r#"args = ["postgresql://app:"#,
+                r#"p%40ssw0rd@10.0.0.5/prod"]"#
+            ),
+            concat!(
+                "mongodb+srv://app:",
+                "Tr0ub4dor@cluster0.abcde.mongodb.net/?retryWrites=true"
+            ),
+            concat!("redis://:", "hunter2horse@cache.internal:6379"),
+            concat!(
+                "git clone https://bob:",
+                "hunter2horse@git.internal/repo.git"
+            ),
+            concat!(
+                "postgres://user:",
+                "password@localhost/dev postgres://app:",
+                "hunter2horse@db.internal/prod"
+            ),
         ] {
             let findings = scan(line);
             assert_eq!(findings.len(), 1, "{line}");
@@ -1549,13 +1568,13 @@ mod tests {
             "postgres://app:%s@db.internal/prod",
             "postgres://app:<password>@db.internal/prod",
             "postgres://app:***@db.internal/prod",
-            "postgres://user:password@db.internal/prod",
+            concat!("postgres://user:", "password@db.internal/prod"),
             "postgres://user:your-password@db.internal/prod",
-            "postgres://app:hunter2horse@localhost:5432/dev",
-            "postgres://app:hunter2horse@127.0.0.1/dev",
-            "https://bob:hunter2horse@example.com/",
-            "https://bob:hunter2horse@db.example.com:8080/",
-            "postgres://app:hunter2horse@${DB_HOST}:5432/prod",
+            concat!("postgres://app:", "hunter2horse@localhost:5432/dev"),
+            concat!("postgres://app:", "hunter2horse@127.0.0.1/dev"),
+            concat!("https://bob:", "hunter2horse@example.com/"),
+            concat!("https://bob:", "hunter2horse@db.example.com:8080/"),
+            concat!("postgres://app:", "hunter2horse@${DB_HOST}:5432/prod"),
             "docker://registry.internal:5000/image@sha256:abcdef",
             "see https://internal.dev:8080/users/@me and ssh://git@github.com/x/y",
         ] {

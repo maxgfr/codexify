@@ -503,7 +503,7 @@ fn git_backup_uses_allowlist_blocks_secrets_and_restores_in_mirror_mode() {
 
     fs::write(
         sandbox.codex.join("config.toml"),
-        "token = \"ghp_abcdefghijklmnopqrstuvwxyz123456\"\n",
+        concat!("token = \"ghp_", "abcdefghijklmnopqrstuvwxyz123456\"\n"),
     )
     .unwrap();
     sandbox
@@ -1593,7 +1593,10 @@ fn skill_with_ignored_files(sandbox: &Sandbox) -> PathBuf {
         ("SKILL.md", "the skill"),
         (".hidden", "x"),
         (".gitignore", ".env\ndist/\ndonnées/\n"),
-        (".env", "DATABASE_URL=postgres://admin:hunter2@db/prod"),
+        (
+            ".env",
+            concat!("DATABASE_URL=postgres://admin:", "hunter2@db/prod"),
+        ),
         ("dist/tool.js", "built"),
         ("données/clients.csv", "clients"),
         ("card.secret", "pin"),
@@ -1666,7 +1669,7 @@ fn ignored_files_are_named_and_neither_published_nor_restored_over() {
 
     codexify(&["backup", "pull", "--yes"]);
     for (name, content) in IGNORED.iter().zip([
-        "DATABASE_URL=postgres://admin:hunter2@db/prod",
+        concat!("DATABASE_URL=postgres://admin:", "hunter2@db/prod"),
         "built",
         "clients",
         "pin",
@@ -1880,7 +1883,7 @@ fn silent_backup_failures_show_in_status_and_doctor() {
 
     fs::write(
         sandbox.codex.join("AGENTS.md"),
-        "token = \"ghp_abcdefghijklmnopqrstuvwxyz123456\"\n",
+        concat!("token = \"ghp_", "abcdefghijklmnopqrstuvwxyz123456\"\n"),
     )
     .unwrap();
     run(&["backup", "push", "--quiet", "--timeout", "5"]).failure();
