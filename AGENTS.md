@@ -28,8 +28,8 @@
 11. Backup automation is best-effort and bounded; it may never block Codex startup.
 12. `purge` detaches integrations before deleting `~/.codexify`.
 13. No required runtime script may live only on a developer machine. Callbacks are internal binary subcommands.
-14. Backup Git commands only ever run through `Git` in `src/git.rs`: bytes stored as they are, none of the user's signing or hooks, no prompt when bounded. A run may be killed at any point, so the next one must recover by itself: a push starts from the remote's state, and a restore records what it needs in `state.json` before it changes a file.
-15. What git excludes is never published, never touched by a restore, and always named. `src/exclusions.rs` is the only place that decides it; when git cannot answer, stop. What is staged must equal the snapshot. A restore never leaves a file in place without the rule that protects it.
+14. Backup Git commands only ever run through `Git` in `src/git.rs`: bytes stored as they are, none of the user's signing or hooks, no prompt when bounded. A run may be killed at any point, so the next one must recover by itself: a push starts from the remote's state, and a restore records what it needs in `state.json` before it changes a file: its mode, which the next run keeps, and the exact names of its temporary files, the only ones it may clean up.
+15. What git excludes is never published, never touched by a restore, and always named. `src/exclusions.rs` is the only place that decides it; when git cannot answer, stop. What is staged must equal the snapshot. A checkout is asked in place with its own configuration, and the answers of all repositories are added up. A restore never replaces or deletes a file that holds ignore rules, and never adds one that takes an exclusion back.
 
 ## Changing behavior
 
