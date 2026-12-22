@@ -124,7 +124,7 @@ What git excludes stays on this machine, so a `.env`, a data folder, or a virtua
 - `.git/info/exclude` and `core.excludesFile` of a skill that is a checkout;
 - when the Codex home is linked into a checkout, such as your dotfiles, the rules of that one too. If it ignores the Codex home as a whole, that rule is set aside, since you asked for a backup, and its other rules still apply.
 
-`codexify backup push` lists what it left out, and `codexify backup status` shows it after an automatic push. The cost: an ignored `dist/` does not reach your other machines. To back one up, un-ignore it in the `.gitignore` next to it (`!dist/`). Git gives the answer, for a gist too: when it is missing or fails, push and pull stop and say what to do.
+`codexify backup push` lists what it left out, and `codexify backup status` shows it after an automatic push. The cost: an ignored `dist/` does not reach your other machines. To back one up, un-ignore it in the `.gitignore` next to it (`!dist/`). Git gives the answer, for a gist too: when it is missing or fails, push and pull stop and say what to do. A push also stops, and names the files, when git would leave out of the repository something that is not ignored here.
 
 If an earlier version published an ignored file, the next push removes it from the current version and `status` and `doctor` say so, even when the file is gone from this machine. The history of the repository or gist still has it: change every secret in it, and to erase it delete that remote and run `codexify backup init` with a new one.
 
@@ -173,7 +173,7 @@ codexify backup auto off
 codexify backup off
 ```
 
-Backup failures never prevent Codex from launching. They are silent at that moment, so `codexify backup status` shows the last successful push and the last failure with its reason, and `codexify doctor` fails while the latest one failed. Git runs without your commit signing, hooks, or line-ending conversion, and an automatic push never prompts for credentials. Concurrent push/pull operations are serialized on macOS and Linux; an overlapping operation fails promptly instead of altering the shared Git cache. A failed Git push can be retried without changing the snapshot.
+Backup failures never prevent Codex from launching. They are silent at that moment, so `codexify backup status` shows the last successful push and the last failure with its reason, and `codexify doctor` fails while the latest one failed. Git runs without your commit signing, hooks, or line-ending conversion, and an automatic push never prompts for credentials. Concurrent push/pull operations are serialized on macOS and Linux; an overlapping operation fails promptly instead of altering the shared Git cache. A failed Git push can be retried: each one starts from what the remote holds, and never sends a commit that an earlier attempt could not.
 
 ## Project sync with Conforme
 

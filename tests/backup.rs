@@ -259,6 +259,28 @@ impl World {
         }
     }
 
+    /// The names in every commit that the remote holds.
+    fn ever_published(&self) -> BTreeSet<String> {
+        if self.backend == Backend::Gist {
+            return self.published();
+        }
+        self.git(
+            &self.remote(),
+            &[
+                "log",
+                "--all",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-z",
+            ],
+        )
+        .split('\0')
+        .filter_map(|name| name.strip_prefix("codex/"))
+        .map(str::to_owned)
+        .collect()
+    }
+
     fn put(&self, name: &str, content: &str) {
         write(&self.codex.join(name), content);
     }
@@ -327,6 +349,7 @@ fn every_rule_that_git_applies_here_counts() {
         world.git(&world.codex, &["init", "--quiet", "skills/plain"]);
         world.put("skills/plain/both.global", "local 7");
         world.put("skills/plain/sub/anchored", "local 8");
+        world.put("skills/taken-back.global", "skill");
         // One copied out of the repository it was a submodule of
         world.put("skills/copied/.git", "gitdir: ../nowhere\n");
         world.put("skills/copied/SKILL.md", "skill");
@@ -343,6 +366,7 @@ fn every_rule_that_git_applies_here_counts() {
             "skills/configured/notes.md",
             "skills/copied/SKILL.md",
             "skills/exclude/SKILL.md",
+            "skills/taken-back.global",
         ];
         assert_eq!(
             world.published(),
@@ -562,4 +586,97 @@ fn ignored_files_alone_in_nested_folders_do_not_stop_a_push() {
         world.ok(PULL);
         assert_eq!(world.read("skills/a/b/test.log").unwrap(), "local");
     }
+}
+
+#[test]
+fn a_refused_push_leaves_nothing_for_the_next_one_to_publish() {
+    // FR-006 the first push to an empty repository kept its refused commit.
+    let world = World::new(Backend::Repo);
+    let hook = world.remote().join("hooks/pre-receive");
+    write(&hook, "#!/bin/sh\nexit 1\n");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    world.put("AGENTS.md", "# Agents");
+    world.put("skills/x/.env", "too early");
+    world.fails(PUSH);
+    fs::remove_file(&hook).unwrap();
+    world.put("skills/x/.gitignore", ".env\n");
+    let pushed = world.ok(PUSH);
+    assert!(!pushed.contains("WARNING"), "{pushed}");
+    assert_eq!(
+        world.ever_published(),
+        ["AGENTS.md", "skills/x/.gitignore"]
+            .map(str::to_owned)
+            .into()
+    );
+
+    // The same once the repository has a history
+    write(&hook, "#!/bin/sh\nexit 1\n");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    world.put("skills/y/.env", "too early");
+    world.fails(PUSH);
+    fs::remove_file(&hook).unwrap();
+    world.put("skills/y/.gitignore", ".env\n");
+    world.ok(PUSH);
+    assert!(!world.ever_published().contains("skills/y/.env"));
+}
+
+#[test]
+fn a_damaged_cache_is_made_again() {
+    // FR-006 the watchdog can kill a clone, or the removal of an old one, halfway.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# 0");
+    let cache = world.state.join("backup-repo");
+    let damages: [&dyn Fn(); 5] = [
+        // A clone that did not note what to fetch
+        &|| {
+            fs::create_dir_all(&cache).unwrap();
+            world.git(&cache, &["init", "--quiet"]);
+            let remote = world.remote();
+            world.git(&cache, &["config", "remote.origin.url", text(&remote)]);
+        },
+        &|| fs::remove_dir_all(cache.join(".git")).unwrap(),
+        &|| fs::remove_file(cache.join(".git/HEAD")).unwrap(),
+        &|| fs::remove_dir_all(cache.join(".git/objects")).unwrap(),
+        &|| fs::create_dir_all(world.state.join("backup-repo.new/.git")).unwrap(),
+    ];
+    for (index, damage) in damages.iter().enumerate() {
+        damage();
+        let content = format!("# {index}");
+        world.put("AGENTS.md", &content);
+        world.ok(PUSH);
+        damage();
+        world.put("AGENTS.md", "# Changed");
+        world.ok(PULL);
+        assert_eq!(world.read("AGENTS.md").unwrap(), content);
+    }
+    // Without the remote, the cache stays for the next time
+    let away = world.temp.path().join("away.git");
+    fs::rename(world.remote(), &away).unwrap();
+    world.fails(PUSH);
+    assert!(cache.join("codex/AGENTS.md").exists());
+    fs::rename(&away, world.remote()).unwrap();
+    world.ok(PUSH);
+}
+
+#[test]
+fn a_push_that_git_would_make_incomplete_fails_and_names_the_files() {
+    // FR-006 it reported success, and a restore then deleted the files.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# Agents");
+    world.ok(PUSH);
+    world.global_rules("/codex/skills/\n");
+    world.put("skills/x/only", "only here");
+    world.put("skills/é/only", "only here");
+    let before = world.git(&world.remote(), &["rev-parse", "HEAD"]);
+    let message = world.fails(PUSH);
+    assert!(
+        message.contains("skills/x/only") && message.contains("skills/é/only"),
+        "{message}"
+    );
+    assert_eq!(world.git(&world.remote(), &["rev-parse", "HEAD"]), before);
+    let status = world.ok(&["backup", "status"]);
+    assert!(status.contains("skills/x/only"), "{status}");
+    world.global_rules("");
+    world.ok(PUSH);
+    assert!(world.published().contains("skills/é/only"));
 }

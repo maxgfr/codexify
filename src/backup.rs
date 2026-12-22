@@ -1,6 +1,6 @@
 use crate::command;
 use crate::exclusions::{
-    Exclusions, RULE_FILE, Rules, directories, read_rule_file, read_rules, topmost,
+    Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, read_rules, topmost,
 };
 use crate::fsutil::{atomic_write, read_or_empty};
 use crate::git::Git;
@@ -719,15 +719,103 @@ fn push_repo(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
         fs::remove_dir_all(&destination)?;
     }
     copy_tree(snapshot, &destination)?;
-    // Never `--force`: an ignore rule may be all that stands between a .env and
-    // the remote. The snapshot has none of the ignored files, and names them.
-    git.run(&["add", "--all", "codex"])?;
+    // From an empty index, so that a name has the case it has here, and git's
+    // rules apply to the files the remote has already. Never `--force`: an ignore
+    // rule may be all that stands between a .env and the remote.
+    let unstage = |path| {
+        git.run(&[
+            "rm",
+            "-r",
+            "--cached",
+            "--quiet",
+            "--ignore-unmatch",
+            "--",
+            path,
+        ])
+    };
+    unstage("codex")?;
+    // The rules of the Codex home are not backed up, but one of them may take
+    // back a global one
+    let home_rules = destination.join(RULE_FILE);
+    if let Some(rules) = source.rules.get(Path::new("")) {
+        fs::write(&home_rules, rules)?;
+    }
+    git.run(&["add", "--all"])?;
+    if home_rules.exists() {
+        unstage("codex/.gitignore")?;
+        fs::remove_file(&home_rules)?;
+    }
+    let unfaithful = unfaithful_in_index(&git, snapshot)?;
+    if !unfaithful.is_empty() {
+        let more = unfaithful.len().saturating_sub(10);
+        bail!(
+            "git did not take {} as in this configuration, so the backup would not be complete and \
+             nothing was pushed: {}{}. An ignore rule about a folder named 'codex' is the usual \
+             cause: anchor it to its own repository, or un-ignore these files",
+            if unfaithful.len() == 1 {
+                "a file"
+            } else {
+                "some files"
+            },
+            unfaithful[..unfaithful.len() - more].join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        );
+    }
     if !git.succeeds(&["diff", "--cached", "--quiet"])? {
         git.commit("chore: update Codex backup")?;
     }
-    // A previous bounded or failed push may already have committed the snapshot.
-    // Always retry publishing the committed HEAD, even when the index is clean.
+    // The remote's state plus at most this commit: see `prepare_repo`
     git.transfer(&["push", "origin", "HEAD"])
+}
+
+/// The files that are not staged as the snapshot has them.
+fn unfaithful_in_index(git: &Git, snapshot: &Path) -> Result<Vec<String>> {
+    let mut wrong = BTreeSet::new();
+    // By the file a name leads to: git may spell an accented one differently
+    let mut staged = BTreeMap::new();
+    for entry in git
+        .bytes(&["ls-files", "--stage", "-z", "--", "codex"])?
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        // "MODE OBJECT STAGE\tcodex/NAME"
+        let tab = entry.iter().position(|byte| *byte == b'\t');
+        let (fields, name) = entry.split_at(tab.context("git ls-files gave an unknown entry")?);
+        let object =
+            String::from_utf8_lossy(fields.split(|byte| *byte == b' ').nth(1).unwrap_or(b""));
+        let name = path_from_git(&name[1..])?
+            .strip_prefix("codex")?
+            .to_path_buf();
+        match fs::canonicalize(snapshot.join(&name)) {
+            Ok(file) => {
+                staged.insert(file, object.into_owned());
+            }
+            Err(_) => {
+                wrong.insert(name.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let files = allowed_files(snapshot)?;
+    // Few enough for the length of a command line
+    for files in files.chunks(200) {
+        let args = ["hash-object", "--no-filters", "--"];
+        let mut command = git.command(&args);
+        command.args(files.iter().map(|file| snapshot.join(file)));
+        let objects = command::checked_output(command, &args)?;
+        let mut objects = objects.lines();
+        for file in files {
+            let expected = objects.next().context("git hash-object gave no name")?;
+            let found = staged.get(&fs::canonicalize(snapshot.join(file))?);
+            if found.map(String::as_str) != Some(expected) {
+                wrong.insert(file.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(wrong.into_iter().collect())
 }
 
 fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
@@ -743,57 +831,73 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
 }
 
 /// Bring the cache to the state of the remote, whatever an earlier run left in
-/// it: the watchdog may have killed that one at any point.
+/// it: the watchdog may have killed that one at any point. A push never builds
+/// on a commit that did not get out, which may hold a file excluded since.
 fn prepare_repo(paths: &Paths, target: &str, for_push: bool, bounded: bool) -> Result<Git> {
-    let git = Git::new(
-        command::find("git").context("git was not found in PATH")?,
-        paths.state.join("backup-repo"),
-        bounded,
-    );
-    if git.work().join(".git").is_dir() {
-        remove_stale_locks(&git.work().join(".git"));
-        if git
-            .output(&["remote", "get-url", "origin"])
-            .is_ok_and(|remote| remote == target)
-        {
-            keep_bytes_and_privacy(git.work())?;
-            git.transfer(&["fetch", "--prune", "origin"])?;
-            let branch = git.output(&["symbolic-ref", "--short", "HEAD"])?;
-            let remote_ref = format!("refs/remotes/origin/{branch}");
-            let has_commits = git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
-            if git.succeeds(&["show-ref", "--verify", "--quiet", &remote_ref])? {
-                // The next push takes a new snapshot, so a commit that never got
-                // out is worth nothing to it. A restore must not guess.
-                if !for_push
-                    && has_commits
-                    && !git.succeeds(&["merge-base", "--is-ancestor", "HEAD", &remote_ref])?
-                {
-                    bail!("local backup cache has unpushed commits; push before restoring");
-                }
-                git.run(&["reset", "--hard", "--quiet", &remote_ref])?;
-                git.run(&["clean", "-ffdxq"])?;
-                return Ok(git);
-            }
-            let remote_refs =
-                git.output(&["for-each-ref", "--format=%(refname)", "refs/remotes/origin"])?;
-            if for_push && remote_refs.is_empty() {
-                return Ok(git);
-            }
-            if has_commits || remote_refs.is_empty() {
-                bail!("remote backup branch is missing; cannot safely synchronize the cache");
-            }
-            // Killed during the clone, before HEAD followed the remote's branch
-        }
+    let program = command::find("git").context("git was not found in PATH")?;
+    let git = Git::new(program.clone(), paths.state.join("backup-repo"), bounded);
+    if git.work().join(".git").is_dir() && synchronize_cache(&git, target, for_push)? {
+        return Ok(git);
+    }
+    // Next to the other one, which a machine that is offline still needs
+    let clone = Git::new(program, paths.state.join("backup-repo.new"), bounded);
+    fs::create_dir_all(&paths.state)?;
+    if clone.work().exists() {
+        fs::remove_dir_all(clone.work())?;
+    }
+    let work = clone.work().to_string_lossy().into_owned();
+    clone.transfer(&["clone", "--no-checkout", "--", target, &work])?;
+    keep_bytes_and_privacy(clone.work())?;
+    if clone.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
+        clone.run(&["reset", "--hard", "--quiet"])?;
+    }
+    if git.work().exists() {
         fs::remove_dir_all(git.work())?;
     }
-    fs::create_dir_all(&paths.state)?;
-    let work = git.work().to_string_lossy().into_owned();
-    git.transfer(&["clone", "--no-checkout", "--", target, &work])?;
-    keep_bytes_and_privacy(git.work())?;
-    if git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
-        git.run(&["reset", "--hard", "--quiet"])?;
-    }
+    fs::rename(clone.work(), git.work())?;
     Ok(git)
+}
+
+/// Whether the cache could be brought to the state of the remote. If not, it is
+/// for another remote, the remote has no such branch any more, or an earlier run
+/// was killed while it made it: a new clone answers all of these.
+fn synchronize_cache(git: &Git, target: &str, for_push: bool) -> Result<bool> {
+    remove_stale_locks(&git.work().join(".git"));
+    if !git
+        .output(&["remote", "get-url", "origin"])
+        .is_ok_and(|remote| remote == target)
+    {
+        return Ok(false);
+    }
+    keep_bytes_and_privacy(git.work())?;
+    let Ok(branch) = git.output(&["symbolic-ref", "--short", "HEAD"]) else {
+        return Ok(false);
+    };
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let has_commits = git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    // The next push takes a new snapshot, so a commit that never got out is
+    // worth nothing to it. A restore must not guess.
+    let must_keep = || -> Result<bool> {
+        Ok(!for_push
+            && has_commits
+            && !git.succeeds(&["merge-base", "--is-ancestor", "HEAD", &remote_ref])?)
+    };
+    if let Err(error) = git.transfer(&["fetch", "--prune", "origin"]) {
+        return if must_keep()? { Err(error) } else { Ok(false) };
+    }
+    if git.succeeds(&["show-ref", "--verify", "--quiet", &remote_ref])? {
+        if must_keep()? {
+            bail!("local backup cache has unpushed commits; push before restoring");
+        }
+        return Ok(git
+            .run(&["reset", "--hard", "--quiet", &remote_ref])
+            .and_then(|()| git.run(&["clean", "-ffdxq"]))
+            .is_ok());
+    }
+    if !for_push && has_commits {
+        bail!("remote backup branch is missing; cannot safely synchronize the cache");
+    }
+    Ok(false)
 }
 
 /// The cache is read by nobody but Codexify, and a `.gitattributes` in a skill
