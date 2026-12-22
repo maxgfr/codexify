@@ -615,12 +615,6 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
             Regex::new(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----")?,
             "private key",
         ),
-        (
-            Regex::new(
-                r#"(?i)(api[_-]?key|token|secret|password)['"]?\s*[=:]\s*['"]?[A-Za-z0-9_./+=-]{16,}"#,
-            )?,
-            "credential assignment",
-        ),
         // Headers and arguments of MCP servers. The digit tells a value from
         // prose such as "Bearer authentication-required" and from placeholders.
         (
@@ -636,6 +630,7 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
             "credential argument",
         ),
     ];
+    let assignments = Assignments::new()?;
     let url_passwords = UrlPasswords::new()?;
     let mut findings = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
@@ -655,6 +650,13 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
                     });
                 }
             }
+            if assignments.found_in(line) {
+                findings.push(SecretFinding {
+                    file: entry.path().strip_prefix(root)?.to_path_buf(),
+                    line: index + 1,
+                    kind: "credential assignment",
+                });
+            }
             if url_passwords.found_in(line) {
                 findings.push(SecretFinding {
                     file: entry.path().strip_prefix(root)?.to_path_buf(),
@@ -667,10 +669,92 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
     Ok(findings)
 }
 
+/// `password = "..."` and the like. Sixteen characters of the alphabet of tokens
+/// are taken for a value, whatever comes next. One with other characters looks
+/// the same as code, a path or a type, so it needs more: quotes or the place of
+/// an environment variable, and a digit or a mark that those do not hold.
+struct Assignments {
+    plain: Regex,
+    quoted: Regex,
+    variable: Regex,
+    reference: Regex,
+    mark: Regex,
+    placeholder: Placeholder,
+}
+
+impl Assignments {
+    fn new() -> Result<Self> {
+        const NAME: &str = r#"(?i:api[_-]?key|token|secret|password)"#;
+        Ok(Self {
+            plain: Regex::new(&format!(
+                r#"{NAME}['"]?\s*[=:]\s*['"]?([A-Za-z0-9_./+=-]{{16,}})([^\s'"`,;)>}}\]]*)"#
+            ))?,
+            quoted: Regex::new(&format!(
+                r#"{NAME}['"]?\s*[=:]\s*(?:"([^\s"]{{16,}})"|'([^\s']{{16,}})')"#
+            ))?,
+            variable: Regex::new(
+                r#"^\s*(?:export\s+)?[A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSWORD)=([^\s"'`(){}<>\[\]]{16,})\s*$"#,
+            )?,
+            // An interpolation, a URL or the name of a secret elsewhere, a path,
+            // a selector, an anchor in a document, an address, a pattern
+            reference: Regex::new(concat!(
+                r"^\$|\$[({]|\$[A-Z_]{3}|\{\{|%[({]|<[^>]*>|^[a-z][a-z0-9+.-]*:|^[@#/.~*^\[(]|",
+                r"^[\w./-]*[./][\w./-]*#|^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$|",
+                r"\[[^\]]*\]|\([^)]*\)|\\[dswb]|\{[0-9,]+\}",
+            ))?,
+            mark: Regex::new(r"[0-9]|[A-Za-z][!^~]+[A-Za-z]")?,
+            placeholder: Placeholder::new()?,
+        })
+    }
+
+    fn found_in(&self, line: &str) -> bool {
+        self.plain
+            .captures_iter(line)
+            .any(|parts| !parts[2].is_empty() || !self.placeholder.is_match(&parts[1]))
+            || self
+                .quoted
+                .captures_iter(line)
+                .chain(self.variable.captures_iter(line))
+                .filter_map(|parts| parts.iter().skip(1).flatten().next())
+                .map(|value| value.as_str())
+                .any(|value| {
+                    self.mark.is_match(value)
+                        && !self.reference.is_match(value)
+                        && !self.placeholder.is_match(value)
+                })
+    }
+}
+
+/// A value that says itself that it is none: "YOUR_GITHUB_TOKEN". It has no
+/// digit, and nothing but words.
+struct Placeholder {
+    words: Regex,
+    telling: Regex,
+}
+
+impl Placeholder {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            words: Regex::new(r"^[A-Za-z]+(?:[-_.]+[A-Za-z]+)*[-_.]*$|^[xX*._-]+$")?,
+            telling: Regex::new(concat!(
+                r"(?i)(?:^|[-_.])(?:your|placeholder|redacted|example|change[-_]?(?:me|this|it)|",
+                r"replace[-_]?(?:me|this|it|with)|(?:insert|enter|paste|put)[-_].*[-_]here)(?:$|[-_.])|",
+                r"(?:^|[-_.])x{4,}(?:$|[-_.])|^[xX*._-]+$",
+            ))?,
+        })
+    }
+
+    fn is_match(&self, value: &str) -> bool {
+        self.words.is_match(value) && self.telling.is_match(value)
+    }
+}
+
 /// `scheme://user:password@host`, as in `DATABASE_URL`. Documentation is full of
 /// them, so three kinds pass: a variable or a placeholder, a stand-in word such
-/// as "password", and a server on this machine or on example.com.
+/// as "password", and a server on this machine or on example.com. A variable for
+/// the server alone does not make the password one.
 struct UrlPasswords {
+    placeholder: Placeholder,
     url: Regex,
     stand_in: Regex,
     harmless_host: Regex,
@@ -679,6 +763,7 @@ struct UrlPasswords {
 impl UrlPasswords {
     fn new() -> Result<Self> {
         Ok(Self {
+            placeholder: Placeholder::new()?,
             url: Regex::new(
                 r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:"'`<>\[\]]*:([^\s/@"'`<>]+)@([^\s/"'`<>]+)"#,
             )?,
@@ -689,14 +774,16 @@ impl UrlPasswords {
             ))?,
             harmless_host: Regex::new(concat!(
                 r"(?i)^(?:localhost|127\.[0-9.]+|0\.0\.0\.0|(?:[a-z0-9-]+\.)*example(?:\.[a-z]+)?|",
-                r"host|hostname|sha256|\$[({a-z_].*|\{.*)(?::[^:]*)?(?:[?#,].*)?$",
+                r"host|hostname|sha256)(?::[^:]*)?(?:[?#,].*)?$",
             ))?,
         })
     }
 
     fn found_in(&self, line: &str) -> bool {
         self.url.captures_iter(line).any(|parts| {
-            !self.stand_in.is_match(&parts[1]) && !self.harmless_host.is_match(&parts[2])
+            !self.stand_in.is_match(&parts[1])
+                && !self.placeholder.is_match(&parts[1])
+                && !self.harmless_host.is_match(&parts[2])
         })
     }
 }
@@ -1769,6 +1856,64 @@ mod tests {
     }
 
     #[test]
+    fn secret_scan_tells_a_literal_password_from_a_placeholder() {
+        // FR-006 A miss publishes a secret, and a false alarm stops the backup.
+        let scan = |line: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            fs::write(temp.path().join("AGENTS.md"), line).unwrap();
+            scan_secrets(temp.path()).unwrap()
+        };
+        for line in [
+            r#"PASSWORD = "synthetic!pass-word-value""#,
+            r#"PASSWORD = "Synth3tic!pass&word""#,
+            "PASSWORD=synthetic!pass-word-value",
+            "export DB_PASSWORD=Synth3tic!pass#word",
+            r#"{"password": "Synth3tic#pass$word"}"#,
+            "secret = '1234567890:synthetic-value'",
+            // What was found before still is
+            "password = synthetic-literal-value",
+            "token = \"fake-test-token-value123\"",
+            "token = \"your-token-is-fake-test-value123\"",
+            "api_key: abcdefghijklmnop!rest",
+        ] {
+            let findings = scan(line);
+            assert_eq!(findings.len(), 1, "{line}");
+            assert_eq!(findings[0].kind, "credential assignment", "{line}");
+        }
+        for line in [
+            r#"GITHUB_TOKEN = "YOUR_GITHUB_TOKEN""#,
+            "GITHUB_TOKEN=your-github-token-here",
+            r#"api_key: "REPLACE_WITH_YOUR_API_KEY""#,
+            r#"token = "xxxxxxxxxxxxxxxxxxxxxxxx""#,
+            r#"password = "change-me-change-me""#,
+            r#"secret = "INSERT_THE_SECRET_HERE""#,
+            r#"password = "<a password of 16 characters>""#,
+            r#"password = "<your-password-1234>""#,
+            r#"password = "${DB_PASSWORD_2:-unset}""#,
+            "PASSWORD=$(pass show db/prod2)",
+            "PASSWORD=${DB_PASSWORD_2:-unset}",
+            // Code, types and documents
+            "token = get_token(arguments.file2)",
+            "token: string|undefined|null,",
+            "  password: z.string().min(8).max(100),",
+            "token: this.state!.currentToken2,",
+            r#""token": "https://login.example.com/oauth2/token""#,
+            r##""password": "#/definitions/password2""##,
+            r#""token": "docs/auth.md#token-2""#,
+            r#""secret": "arn:aws:secretsmanager:eu-west-1:123456789012:secret:db""#,
+            r#""secret": "op://vault2/database/password""#,
+            r#""token": "^[A-Za-z0-9]{32,64}$""#,
+            r#""password": "someone2@mail.example.com""#,
+            r#""token": "@scope/package-name2""#,
+            r#""password": "The password, 16 characters or more""#,
+            "password: 'input[type=password][tabindex=1]'",
+            "?token=abc123&user=someone&page=1234",
+        ] {
+            assert!(scan(line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
     fn secret_scan_finds_a_password_in_a_url() {
         // FR-006 A connection string has no shape of its own, only its place.
         let scan = |line: &str| {
@@ -1799,6 +1944,10 @@ mod tests {
                 "password@localhost/dev postgres://app:",
                 "hunter2horse@db.internal/prod"
             ),
+            // The server is a variable, the password is not
+            concat!("postgres://app:", "hunter2horse@${DB_HOST}:5432/prod"),
+            concat!("postgres://app:", "hunter2horse@$DB_HOST/prod"),
+            concat!("postgres://app:", "hunter2horse@{host}/prod"),
         ] {
             let findings = scan(line);
             assert_eq!(findings.len(), 1, "{line}");
@@ -1818,7 +1967,10 @@ mod tests {
             concat!("postgres://app:", "hunter2horse@127.0.0.1/dev"),
             concat!("https://bob:", "hunter2horse@example.com/"),
             concat!("https://bob:", "hunter2horse@db.example.com:8080/"),
-            concat!("postgres://app:", "hunter2horse@${DB_HOST}:5432/prod"),
+            "postgres://app:${DB_PASSWORD}@${DB_HOST}:5432/prod",
+            concat!("postgres://user:", "password@${DB_HOST}:5432/prod"),
+            "postgres://app:YOUR_DB_PASSWORD@db.internal/prod",
+            "postgres://{user}:{password}@{host}/prod",
             "docker://registry.internal:5000/image@sha256:abcdef",
             "see https://internal.dev:8080/users/@me and ssh://git@github.com/x/y",
         ] {
