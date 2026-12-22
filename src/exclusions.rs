@@ -35,6 +35,7 @@ pub(crate) struct Exclusions {
     /// `None` when there was nothing to ask about.
     git: Option<Scratch>,
     repositories: Vec<Repository>,
+    ignores_case: bool,
 }
 
 /// An empty repository, in which the trees are built one after the other.
@@ -61,9 +62,13 @@ struct Repository {
 impl Exclusions {
     /// `local` are the allow-listed files of the Codex home.
     pub(crate) fn new(paths: &Paths, local: &BTreeSet<PathBuf>) -> Result<Self> {
+        let ignores_case = local
+            .first()
+            .is_some_and(|name| ignores_case(&paths.codex, name));
         let mut result = Self {
             git: None,
             repositories: Vec::new(),
+            ignores_case,
         };
         if local.is_empty() {
             return Ok(result);
@@ -72,9 +77,6 @@ impl Exclusions {
             "git was not found in PATH; without it Codexify cannot tell which files your ignore \
              rules exclude, so nothing was changed. Install git and run this again",
         )?;
-        let ignores_case = local
-            .first()
-            .is_some_and(|name| ignores_case(&paths.codex, name));
         let scratch = Scratch::new(program.clone(), ignores_case)?;
         let own = Repository {
             // What the user's template for new repositories puts there
@@ -155,6 +157,13 @@ impl Exclusions {
             }
         }
         Ok(excluded)
+    }
+
+    /// Whether git reads the file at `path` as rules.
+    pub(crate) fn is_rule_file(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            name == RULE_FILE || self.ignores_case && name.eq_ignore_ascii_case(RULE_FILE)
+        })
     }
 }
 

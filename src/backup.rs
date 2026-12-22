@@ -1,6 +1,7 @@
 use crate::command;
 use crate::exclusions::{
-    Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, read_rules, topmost,
+    Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, read_rules,
+    same_file, topmost,
 };
 use crate::fsutil::{atomic_write, read_or_empty};
 use crate::git::Git;
@@ -1110,19 +1111,150 @@ fn gh_api_input(gh: &Path, args: &[&str], body: &Value) -> Result<()> {
     Ok(())
 }
 
-fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
-    let mut remote: BTreeSet<_> = allowed_files(snapshot)?.into_iter().collect();
-    if remote.is_empty() {
+/// What a restore does to the files of this machine.
+struct RestorePlan {
+    write: Vec<PathBuf>,
+    delete: Vec<PathBuf>,
+    /// `.gitignore` files that stay as they are although the backup has another
+    /// one, or none: git would no longer exclude a file that is left in place.
+    kept_rules: Vec<PathBuf>,
+}
+
+/// Files that git excludes, by the rules here or by the restored ones, are not
+/// touched: no backup holds them. Everything is compared as the file system does
+/// it, as `File` in the backup and `file` here may be one file.
+fn plan_restore(paths: &Paths, snapshot: &Path, mode: &RestoreMode) -> Result<RestorePlan> {
+    let backup: BTreeSet<_> = allowed_files(snapshot)?.into_iter().collect();
+    if backup.is_empty() {
         bail!("backup has no allow-listed files; local data was not changed");
     }
-    let mut local: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
-    // Never backed up, so a restore neither deletes nor replaces them
-    for file in Source::read(paths)?.excluded {
-        local.remove(&file);
-        remote.remove(&file);
+    let source = Source::read(paths)?;
+    let excluded = &source.excluded;
+    let mut here = BTreeMap::new();
+    for file in &backup {
+        here.insert(file, local_spellings(&paths.codex, &source.files, file));
     }
+
+    // The `.gitignore` files that the restore would write or delete, by directory
+    let local_directories = directories(&source.files);
+    let spelled_here = |directory: &Path| {
+        if local_directories.contains(directory) {
+            return directory.to_path_buf();
+        }
+        let path = paths.codex.join(directory);
+        local_directories
+            .iter()
+            .find(|local| same_file(&paths.codex.join(local), &path))
+            .cloned()
+            .unwrap_or_else(|| directory.to_path_buf())
+    };
+    let mut rule_changes: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
+    for (directory, content) in read_rules(snapshot, &backup)? {
+        let content = decode_portable(&content, paths.home.to_string_lossy().as_bytes());
+        rule_changes.insert(spelled_here(&directory), Some(content));
+    }
+    if *mode == RestoreMode::Mirror {
+        for file in &source.files {
+            let directory = file.parent().unwrap_or(Path::new(""));
+            if source.exclusions.is_rule_file(file) && !rule_changes.contains_key(directory) {
+                rule_changes.insert(directory.to_path_buf(), None);
+            }
+        }
+    }
+    rule_changes.retain(|directory, content| source.rules.get(directory) != content.as_ref());
+
+    let mut kept = BTreeSet::new();
+    let excluded_after = loop {
+        let mut rules = source.rules.clone();
+        for (directory, content) in &rule_changes {
+            if !kept.contains(directory) {
+                match content {
+                    Some(content) => rules.insert(directory.clone(), content.clone()),
+                    None => rules.remove(directory),
+                };
+            }
+        }
+        let after = source.exclusions.among(&source.files, &rules)?;
+        let exposed: Vec<_> = excluded.difference(&after).collect();
+        // All the rules that apply to a file are above it. Once none of those
+        // change, it is excluded as before.
+        let more: Vec<_> = rule_changes
+            .keys()
+            .filter(|directory| {
+                !kept.contains(*directory)
+                    && (exposed.iter().any(|file| file.starts_with(directory))
+                        || excluded.union(&after).any(|file| {
+                            source.exclusions.is_rule_file(file) && file.parent() == Some(directory)
+                        }))
+            })
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            break after;
+        }
+        kept.extend(more);
+    };
+    let untouched = |file: &PathBuf| {
+        excluded.contains(file)
+            || excluded_after.contains(file)
+            || source.exclusions.is_rule_file(file)
+                && file.parent().is_some_and(|parent| kept.contains(parent))
+    };
+
+    let mut write: Vec<_> = backup
+        .iter()
+        .filter(|file| {
+            let parent = spelled_here(file.parent().unwrap_or(Path::new("")));
+            let kept_rule = source.exclusions.is_rule_file(file) && kept.contains(&parent);
+            !kept_rule && !here[file].iter().any(untouched)
+        })
+        .cloned()
+        .collect();
+    // Rules first, so that a restore cut short has the files they protect
+    write.sort_by_key(|file| !source.exclusions.is_rule_file(file));
+    let mut delete: Vec<_> = Vec::new();
+    if *mode == RestoreMode::Mirror {
+        let restored: BTreeSet<_> = here.values().flatten().collect();
+        delete.extend(
+            source
+                .files
+                .iter()
+                .filter(|file| !restored.contains(file) && !untouched(file))
+                .cloned(),
+        );
+    }
+    Ok(RestorePlan {
+        write,
+        delete,
+        kept_rules: kept
+            .iter()
+            .map(|directory| directory.join(RULE_FILE))
+            .filter(|file| !excluded.contains(file))
+            .collect(),
+    })
+}
+
+/// The local files that `file` leads to: itself, or the same under a name that
+/// differs in case or Unicode form.
+fn local_spellings(root: &Path, local: &BTreeSet<PathBuf>, file: &Path) -> Vec<PathBuf> {
+    if let Some(same) = local.get(file) {
+        return vec![same.clone()];
+    }
+    let path = root.join(file);
+    if path.symlink_metadata().is_err() {
+        return Vec::new();
+    }
+    local
+        .iter()
+        .filter(|name| same_file(&root.join(name), &path))
+        .cloned()
+        .collect()
+}
+
+fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
+    let plan = plan_restore(paths, snapshot, &mode)?;
     let mut changes = Vec::new();
-    for path in &remote {
+    for path in &plan.write {
         ensure_restore_target(&paths.codex, path)?;
         let source = fs::read(snapshot.join(path))?;
         let portable = decode_portable(&source, paths.home.to_string_lossy().as_bytes());
@@ -1145,9 +1277,13 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
             ));
         }
     }
-    if mode == RestoreMode::Mirror {
-        for path in local.difference(&remote) {
-            changes.push(format!("D {}", path.display()));
+    for path in &plan.delete {
+        changes.push(format!("D {}", path.display()));
+    }
+    if !plan.kept_rules.is_empty() {
+        println!("Not restored, because files on this machine would no longer be ignored by git:");
+        for path in &plan.kept_rules {
+            println!("  {}", path.display());
         }
     }
     if changes.is_empty() {
@@ -1168,7 +1304,7 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     if state.backup_hooks {
         remove_backup_hook(paths)?;
     }
-    for path in &remote {
+    for path in &plan.write {
         let target = paths.codex.join(path);
         let bytes = fs::read(snapshot.join(path))?;
         let restored = decode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
@@ -1177,12 +1313,10 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
             make_executable(&target)?;
         }
     }
-    if mode == RestoreMode::Mirror {
-        for path in local.difference(&remote) {
-            let target = paths.codex.join(path);
-            crate::fsutil::backup_before_write(&target, &paths.state)?;
-            fs::remove_file(target)?;
-        }
+    for path in &plan.delete {
+        let target = paths.codex.join(path);
+        crate::fsutil::backup_before_write(&target, &paths.state)?;
+        fs::remove_file(target)?;
     }
     let executable = std::env::current_exe()?;
     if state.notifications_enabled {

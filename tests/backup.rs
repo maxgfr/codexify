@@ -482,6 +482,30 @@ fn an_ignore_file_counts_whatever_the_case_of_its_name() {
 }
 
 #[test]
+fn a_file_renamed_only_in_case_survives_a_restore() {
+    // FR-006 the restored file was deleted under its other name.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        if !world.ignores_case() {
+            return;
+        }
+        world.put("skills/x/File", "content");
+        world.put("skills/é/file", "accent");
+        world.ok(PUSH);
+        for (from, to) in [("skills/x/File", "skills/x/file"), ("skills/é", "skills/É")] {
+            fs::rename(world.codex.join(from), world.codex.join(to)).unwrap();
+        }
+        world.ok(PULL);
+        assert_eq!(world.read("skills/x/file").as_deref(), Some("content"));
+        assert_eq!(world.read("skills/é/file").as_deref(), Some("accent"));
+        // The next push takes the new name, for a machine that tells them apart
+        world.ok(PUSH);
+        assert!(world.published().contains("skills/x/file"));
+        assert!(!world.published().contains("skills/x/File"));
+    }
+}
+
+#[test]
 fn a_push_stops_when_git_cannot_tell_what_is_ignored() {
     // FR-006 without git, a gist got the files that a global rule excludes.
     for backend in BACKENDS {
@@ -679,4 +703,69 @@ fn a_push_that_git_would_make_incomplete_fails_and_names_the_files() {
     world.global_rules("");
     world.ok(PUSH);
     assert!(world.published().contains("skills/é/only"));
+}
+
+#[test]
+fn a_restore_keeps_the_rules_that_protect_a_file_it_leaves() {
+    // FR-006 the first restore deleted the rule, the second one the file.
+    for backend in BACKENDS {
+        for (name, there) in [
+            // Not in the backup, another one there, one that takes it back
+            ("skills/x/.gitignore", None),
+            ("skills/x/.gitignore", Some("*.log\n")),
+            ("skills/x/.gitignore", Some(".env\n!.env\n")),
+            ("skills/.gitignore", None),
+        ] {
+            let world = World::new(backend);
+            world.put("AGENTS.md", "# Agents");
+            world.put("skills/unused/.gitignore", "*.unused\n");
+            world.put("skills/unused/SKILL.md", "skill");
+            if let Some(there) = there {
+                world.put(name, there);
+            }
+            world.ok(PUSH);
+            fs::write(world.codex.join("AGENTS.md"), "# Changed").unwrap();
+            world.put("skills/x/.env", "local");
+            world.put(name, ".env\nx/.env\n");
+            world.put("skills/other/.gitignore", "*.unused\n");
+            for additive in [false, true, false] {
+                let said = if additive {
+                    world.ok(&["backup", "pull", "--yes", "--additive"])
+                } else {
+                    world.ok(PULL)
+                };
+                // Where nothing is deleted, no rule is missed either
+                assert_eq!(said.contains(name), !additive || there.is_some(), "{said}");
+                assert_eq!(world.read("skills/x/.env").as_deref(), Some("local"));
+                assert_eq!(world.read(name).as_deref(), Some(".env\nx/.env\n"));
+                assert_eq!(world.read("AGENTS.md").unwrap(), "# Agents");
+                // One that protects nothing follows the backup
+                assert!(world.read("skills/other/.gitignore").is_none());
+            }
+            world.ok(PUSH);
+            assert!(!world.ever_published().contains("skills/x/.env"));
+        }
+    }
+}
+
+#[test]
+fn a_restore_does_not_delete_what_the_restored_rules_exclude() {
+    // FR-006 a file that the backup excludes is in no backup.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# Agents");
+    world.put("skills/x/.gitignore", ".env\n");
+    world.ok(PUSH);
+    fs::remove_file(world.codex.join("skills/x/.gitignore")).unwrap();
+    world.put("skills/x/.env", "local");
+    world.ok(PULL);
+    assert_eq!(world.read("skills/x/.env").as_deref(), Some("local"));
+    assert_eq!(world.read("skills/x/.gitignore").as_deref(), Some(".env\n"));
+    // On a new machine, an old backup still gives everything it has
+    world.publish_as_before("skills/x/.env", "from the backup");
+    fs::remove_dir_all(world.codex.join("skills")).unwrap();
+    world.ok(PULL);
+    assert_eq!(
+        world.read("skills/x/.env").as_deref(),
+        Some("from the backup")
+    );
 }
