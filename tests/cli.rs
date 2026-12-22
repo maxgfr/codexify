@@ -1528,13 +1528,12 @@ fn repository_backup_is_complete() {
     let skill = sandbox.codex.join("skills/demo");
     write_script(&sandbox.codex.join("hooks/stop.sh"));
     fs::create_dir_all(skill.join("dist")).unwrap();
-    fs::write(skill.join(".gitignore"), "dist/\n").unwrap();
     fs::write(skill.join("dist/tool.js"), "built").unwrap();
     fs::write(skill.join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
     fs::write(skill.join("crlf.txt"), "a\r\nb\n").unwrap();
     // A skill installed with `git clone`
     run_git(&skill, &["init", "--quiet"]);
-    run_git(&skill, &["add", ".gitignore"]);
+    run_git(&skill, &["add", "crlf.txt"]);
     run_git(
         &skill,
         &[
@@ -1583,6 +1582,136 @@ fn repository_backup_is_complete() {
         fs::read_to_string(sandbox.codex.join("skills/.system/imagegen/SKILL.md")).unwrap(),
         "v2"
     );
+}
+
+/// A skill with files its own rules, or the user's global ones, keep out of git.
+fn skill_with_ignored_files(sandbox: &Sandbox) -> PathBuf {
+    let skill = sandbox.codex.join("skills/my tool");
+    fs::create_dir_all(skill.join("dist")).unwrap();
+    fs::create_dir_all(skill.join("données")).unwrap();
+    for (name, content) in [
+        ("SKILL.md", "the skill"),
+        (".hidden", "x"),
+        (".gitignore", ".env\ndist/\ndonnées/\n"),
+        (".env", "DATABASE_URL=postgres://admin:hunter2@db/prod"),
+        ("dist/tool.js", "built"),
+        ("données/clients.csv", "clients"),
+        ("card.secret", "pin"),
+    ] {
+        fs::write(skill.join(name), content).unwrap();
+    }
+    skill
+}
+
+const IGNORED: [&str; 4] = [".env", "dist/tool.js", "données/clients.csv", "card.secret"];
+
+#[test]
+fn ignored_files_are_named_and_neither_published_nor_restored_over() {
+    // FR-006 a .env that a skill ignores was published by `git add --force`.
+    let sandbox = Sandbox::new();
+    let rules = sandbox.temp.path().join("global-ignore");
+    fs::write(&rules, "*.secret\n").unwrap();
+    let (remote, git_config) = repo_backup(
+        &sandbox,
+        &format!("{IDENTITY}[core]\n\texcludesFile = {}\n", rules.display()),
+    );
+    let skill = skill_with_ignored_files(&sandbox);
+    let codexify = |args: &[&str]| {
+        let mut command = sandbox.command();
+        command.env("GIT_CONFIG_GLOBAL", &git_config).args(args);
+        let output = command.assert().success().get_output().stdout.clone();
+        String::from_utf8(output).unwrap()
+    };
+    let published = || {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "HEAD",
+            ])
+            .current_dir(&remote)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let pushed = codexify(&["backup", "push"]);
+    let files = published();
+    assert!(files.contains("codex/skills/my tool/SKILL.md"), "{files}");
+    assert!(files.contains("codex/skills/my tool/.hidden"), "{files}");
+    for name in IGNORED {
+        assert!(!files.contains(name), "{name} was published:\n{files}");
+    }
+    for name in [".env", "dist", "données", "card.secret"] {
+        assert!(
+            pushed.contains(&format!("skills/my tool/{name}")),
+            "{pushed}"
+        );
+    }
+    assert!(!pushed.contains("WARNING"), "{pushed}");
+
+    // The automatic push is silent, and status speaks for it
+    fs::create_dir_all(sandbox.codex.join("skills/other")).unwrap();
+    fs::write(sandbox.codex.join("skills/other/.gitignore"), "cache.db\n").unwrap();
+    fs::write(sandbox.codex.join("skills/other/cache.db"), "x").unwrap();
+    assert_eq!(
+        codexify(&["backup", "push", "--quiet", "--timeout", "20"]),
+        ""
+    );
+    assert!(!published().contains("cache.db"));
+    let status = codexify(&["backup", "status"]);
+    assert!(status.contains("skills/other/cache.db"), "{status}");
+
+    codexify(&["backup", "pull", "--yes"]);
+    for (name, content) in IGNORED.iter().zip([
+        "DATABASE_URL=postgres://admin:hunter2@db/prod",
+        "built",
+        "clients",
+        "pin",
+    ]) {
+        assert_eq!(fs::read_to_string(skill.join(name)).unwrap(), content);
+    }
+}
+
+#[test]
+fn an_ignored_file_published_before_is_removed_and_reported() {
+    // FR-006 deleting it from the next commit does not take it out of history.
+    let sandbox = Sandbox::new();
+    let (remote, git_config) = repo_backup(&sandbox, IDENTITY);
+    let skill = skill_with_ignored_files(&sandbox);
+    fs::remove_file(skill.join(".gitignore")).unwrap();
+    fs::write(skill.join(".env"), "PIN=1234").unwrap();
+    let codexify = |args: &[&str]| {
+        let mut command = sandbox.command();
+        command.env("GIT_CONFIG_GLOBAL", &git_config).args(args);
+        let output = command.output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!codexify(&["backup", "push"]).contains("WARNING"));
+    fs::write(skill.join(".gitignore"), ".env\n").unwrap();
+    codexify(&["backup", "push", "--quiet", "--timeout", "20"]);
+    let output = std::process::Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "HEAD"])
+        .current_dir(&remote)
+        .output()
+        .unwrap();
+    let files = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        files.contains("SKILL.md") && !files.contains(".env"),
+        "{files}"
+    );
+    assert!(skill.join(".env").exists());
+    codexify(&["backup", "push"]);
+    let status = codexify(&["backup", "status"]);
+    assert!(
+        status.contains("WARNING") && status.contains("history"),
+        "{status}"
+    );
+    assert!(codexify(&["doctor"]).contains("history"));
+    codexify(&["backup", "init", "repo", remote.to_str().unwrap()]);
+    assert!(!codexify(&["backup", "status"]).contains("WARNING"));
 }
 
 #[test]
@@ -1691,7 +1820,8 @@ fn bounded_backups_never_prompt_on_the_codex_terminal() {
     sandbox.script(
         "git",
         &format!(
-            "printf '%s %s' \"${{GIT_TERMINAL_PROMPT:-unset}}\" \"${{GIT_SSH_COMMAND:-unset}}\" > '{}'\nexit 1",
+            // Reading the ignore rules is local, and comes first
+            "case $1 in init|ls-files) exit 0;; esac\nprintf '%s %s' \"${{GIT_TERMINAL_PROMPT:-unset}}\" \"${{GIT_SSH_COMMAND:-unset}}\" > '{}'\nexit 1",
             seen.display()
         ),
     );
@@ -1775,7 +1905,7 @@ fn silent_backup_failures_show_in_status_and_doctor() {
 }
 
 #[test]
-fn gist_backup_keeps_executable_files_executable() {
+fn gist_backup_keeps_executable_bits_and_leaves_ignored_files_out() {
     // FR-006 a gist has no file modes of its own.
     let sandbox = Sandbox::new();
     let store = sandbox.temp.path().join("gist.json");
@@ -1791,6 +1921,7 @@ fn gist_backup_keeps_executable_files_executable() {
     );
     write_script(&sandbox.codex.join("hooks/stop.sh"));
     fs::write(sandbox.codex.join("AGENTS.md"), "# Agents\n").unwrap();
+    let skill = skill_with_ignored_files(&sandbox);
     for arguments in [
         &["backup", "init", "gist", "abc"][..],
         &["backup", "push"][..],
@@ -1798,6 +1929,11 @@ fn gist_backup_keeps_executable_files_executable() {
         sandbox.command().args(arguments).assert().success();
     }
     let mut pushed: Value = serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
+    let manifest = pushed["files"]["codexify-manifest.json"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(manifest.contains("skills/my tool/SKILL.md"), "{manifest}");
+    assert!(!manifest.contains("/.env"), "{manifest}");
     pushed["public"] = false.into();
     fs::write(&store, serde_json::to_vec(&pushed).unwrap()).unwrap();
     fs::remove_dir_all(sandbox.codex.join("hooks")).unwrap();
@@ -1808,6 +1944,7 @@ fn gist_backup_keeps_executable_files_executable() {
         .success();
     assert!(executable(&sandbox.codex.join("hooks/stop.sh")));
     assert!(!executable(&sandbox.codex.join("AGENTS.md")));
+    assert!(skill.join(".env").exists());
 }
 
 #[test]

@@ -88,6 +88,20 @@ pub fn doctor(paths: &Paths) -> Result<i32> {
             &mut failures,
         );
     }
+    let outcome = PushOutcome::load(paths);
+    if !outcome.left_out.is_empty() {
+        println!(
+            "[info] backup left out {} ignored path(s); see 'codexify backup status'",
+            outcome.left_out.len()
+        );
+    }
+    if !outcome.exposed.is_empty() {
+        check(
+            "no ignored file in the backup's history (see 'codexify backup status')",
+            false,
+            &mut failures,
+        );
+    }
     println!("state directory: {}", paths.state.display());
     println!(
         "caffeine: {}",

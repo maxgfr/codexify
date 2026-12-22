@@ -55,6 +55,13 @@ pub struct PushOutcome {
     pub last_push: Option<u64>,
     #[serde(default)]
     pub last_failure: Option<PushFailure>,
+    /// What the last push left out because git ignores it.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// Ignored files that an earlier push had published: the remote's history
+    /// keeps them, so this is only cleared by configuring a backup again.
+    #[serde(default)]
+    pub exposed: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -73,20 +80,55 @@ impl PushOutcome {
 
     /// Best effort: failing to note an outcome must not change it.
     fn record(paths: &Paths, failure: Option<String>) {
-        let mut outcome = Self::load(paths);
-        match failure {
+        Self::update(paths, |outcome| match failure {
             None => {
                 outcome.last_push = Some(now());
                 outcome.last_failure = None;
             }
             Some(reason) => outcome.last_failure = Some(PushFailure { at: now(), reason }),
-        }
+        });
+    }
+
+    fn update(paths: &Paths, change: impl FnOnce(&mut Self)) {
+        let mut outcome = Self::load(paths);
+        change(&mut outcome);
         let _ = tempfile::NamedTempFile::new_in(&paths.state)
             .ok()
             .and_then(|mut temp| {
                 serde_json::to_writer(&mut temp, &outcome).ok()?;
                 temp.persist(paths.backup_outcome()).ok()
             });
+    }
+
+    fn print_ignored(&self, target: &str) {
+        if !self.left_out.is_empty() {
+            println!("Not backed up, because a .gitignore excludes it; it stays on this machine:");
+            print_list(&self.left_out);
+            println!("To back one up, un-ignore it in the .gitignore of that skill.");
+        }
+        if !self.exposed.is_empty() {
+            println!("WARNING: ignored files were published by an earlier backup:");
+            print_list(&self.exposed);
+            println!(
+                "A push removes them from the current version, but not from the history of {}.",
+                target_label(target)
+            );
+            println!(
+                "Change every secret they hold. To erase them, delete that repository or gist and \
+                 run 'codexify backup init' with a new one, which also ends this message."
+            );
+        }
+    }
+}
+
+fn print_list<'a>(files: impl IntoIterator<Item = &'a String>) {
+    let mut files = files.into_iter();
+    for file in files.by_ref().take(10) {
+        println!("  {file}");
+    }
+    let more = files.count();
+    if more > 0 {
+        println!("  and {more} more");
     }
 }
 
@@ -184,6 +226,10 @@ pub fn init(paths: &Paths, backend: &str, target: &str, additive: bool) -> Resul
         },
     };
     config.save(paths)?;
+    PushOutcome::update(paths, |outcome| {
+        outcome.left_out.clear();
+        outcome.exposed.clear();
+    });
     println!("Backup configured ({}).", backend_name(&config.backend));
     Ok(())
 }
@@ -200,9 +246,10 @@ pub fn status(paths: &Paths) -> Result<()> {
                 "last_push = {}",
                 outcome.last_push.map_or_else(|| "never".to_owned(), ago)
             );
-            if let Some(failure) = outcome.last_failure {
+            if let Some(failure) = &outcome.last_failure {
                 println!("last_failure = {} ({})", ago(failure.at), failure.reason);
             }
+            outcome.print_ignored(&config.target);
         }
         Err(_) => println!("not configured"),
     }
@@ -277,6 +324,9 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
     let _lock = backup_lock(paths)?;
     let result = push_snapshot(paths, &config, timeout_seconds.is_some());
     PushOutcome::record(paths, result.as_ref().err().map(ToString::to_string));
+    if !quiet {
+        PushOutcome::load(paths).print_ignored(&config.target);
+    }
     result?;
     if !quiet {
         println!("Backup pushed.");
@@ -287,7 +337,8 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
 fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
-    collect_snapshot(paths, &snapshot)?;
+    let left_out = collect_snapshot(paths, &snapshot)?;
+    PushOutcome::update(paths, |outcome| outcome.left_out.clone_from(&left_out));
     if allowed_files(&snapshot)?.is_empty() {
         bail!("no allow-listed files to back up; remote data was not changed");
     }
@@ -304,8 +355,23 @@ fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<
         bail!("backup blocked because potential secrets were detected");
     }
     match config.backend {
-        Backend::Repo => push_repo(paths, config, &snapshot, bounded),
-        Backend::Gist => push_gist(config, &snapshot),
+        Backend::Repo => push_repo(paths, config, &snapshot, &left_out, bounded),
+        Backend::Gist => push_gist(paths, config, &snapshot, &left_out),
+    }
+}
+
+/// Note the files of the remote's current version that are ignored here.
+fn record_exposed(paths: &Paths, remote: impl Iterator<Item = String>, left_out: &[String]) {
+    let exposed: Vec<_> = remote
+        .filter(|file| {
+            left_out.iter().any(|ignored| {
+                file.strip_prefix(ignored.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
+        .collect();
+    if !exposed.is_empty() {
+        PushOutcome::update(paths, |outcome| outcome.exposed.extend(exposed));
     }
 }
 
@@ -326,9 +392,15 @@ pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn collect_snapshot(paths: &Paths, target: &Path) -> Result<()> {
+/// Copy what gets published to `target`, and name what git ignores instead.
+pub fn collect_snapshot(paths: &Paths, target: &Path) -> Result<Vec<String>> {
     fs::create_dir_all(target)?;
-    for relative in allowed_files(&paths.codex)? {
+    let files = allowed_files(&paths.codex)?;
+    let ignored = ignored_files(&paths.codex, &files)?;
+    for relative in files {
+        if ignored.files.contains(&relative) {
+            continue;
+        }
         let source = paths.codex.join(&relative);
         let destination = target.join(&relative);
         if let Some(parent) = destination.parent() {
@@ -347,7 +419,84 @@ pub fn collect_snapshot(paths: &Paths, target: &Path) -> Result<()> {
             make_executable(&destination)?;
         }
     }
-    Ok(())
+    Ok(ignored.names)
+}
+
+#[derive(Default)]
+struct Ignored {
+    files: BTreeSet<PathBuf>,
+    /// The same for display, a directory standing for all it holds.
+    names: Vec<String>,
+}
+
+/// Which of `files` git ignores, by the `.gitignore` files among them and the
+/// user's global rules. A `.env` or a data folder was kept out of git on
+/// purpose: it is never published, and a restore leaves it alone.
+///
+/// Git walks a copy of the tree with empty files, so that neither the rules of
+/// a repository that happens to hold `root` nor the index of a skill's checkout
+/// interfere. It is asked to walk rather than given the names because it may
+/// spell an accented one differently from the file system.
+fn ignored_files(root: &Path, files: &[PathBuf]) -> Result<Ignored> {
+    let has_rules = files
+        .iter()
+        .any(|file| file.file_name().is_some_and(|name| name == ".gitignore"));
+    let Some(program) = command::find("git") else {
+        if has_rules {
+            bail!("git was not found in PATH, and is needed to read .gitignore files");
+        }
+        return Ok(Ignored::default());
+    };
+    let temp = tempfile::tempdir()?;
+    let git = Git {
+        program,
+        work: temp.path().to_path_buf(),
+        bounded: false,
+    };
+    git.run(&["init", "--quiet"])?;
+    for file in files {
+        let copy = temp.path().join(file);
+        if let Some(parent) = copy.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if file.file_name().is_some_and(|name| name == ".gitignore") {
+            fs::write(copy, fs::read(root.join(file))?)?;
+        } else {
+            fs::write(copy, "")?;
+        }
+    }
+    let listed = git.output(&[
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ])?;
+    let mut names: Vec<String> = Vec::new();
+    for name in listed.split('\0').filter(|name| !name.is_empty()) {
+        let path = temp.path().join(name);
+        match name.strip_suffix('/') {
+            Some(directory) => {
+                fs::remove_dir_all(path)?;
+                names.push(directory.to_owned());
+            }
+            // Git may list a directory and then what is in it
+            None if path.exists() => {
+                fs::remove_file(path)?;
+                names.push(name.to_owned());
+            }
+            None => {}
+        }
+    }
+    Ok(Ignored {
+        files: files
+            .iter()
+            .filter(|file| !temp.path().join(file).exists())
+            .cloned()
+            .collect(),
+        names,
+    })
 }
 
 /// Let everyone who may read the file run it, as `chmod +x` does.
@@ -594,16 +743,27 @@ impl Git {
     }
 }
 
-fn push_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path, bounded: bool) -> Result<()> {
+fn push_repo(
+    paths: &Paths,
+    config: &BackupConfig,
+    snapshot: &Path,
+    left_out: &[String],
+    bounded: bool,
+) -> Result<()> {
     let git = prepare_repo(paths, &config.target, true, bounded)?;
+    if git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
+        let published = git.output(&["ls-tree", "-r", "--name-only", "-z", "HEAD:codex"]);
+        let published = published.unwrap_or_default();
+        record_exposed(paths, published.split('\0').map(str::to_owned), left_out);
+    }
     let destination = git.work.join("codex");
     if destination.exists() {
         fs::remove_dir_all(&destination)?;
     }
     copy_tree(snapshot, &destination)?;
-    // A skill's .gitignore, or the user's global one, would leave files out of
-    // a backup that says it succeeded, and the next mirror pull deletes them.
-    git.run(&["add", "--all", "--force", "codex"])?;
+    // Never `--force`: an ignore rule may be all that stands between a .env and
+    // the remote. The snapshot has none of the ignored files, and names them.
+    git.run(&["add", "--all", "codex"])?;
     if !git.succeeds(&["diff", "--cached", "--quiet"])? {
         git.commit("chore: update Codex backup")?;
     }
@@ -712,7 +872,12 @@ fn remove_stale_locks(git_directory: &Path) {
     }
 }
 
-fn push_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
+fn push_gist(
+    paths: &Paths,
+    config: &BackupConfig,
+    snapshot: &Path,
+    left_out: &[String],
+) -> Result<()> {
     let gh = command::find("gh").context("gh was not found in PATH")?;
     let mut files = Map::new();
     let mut manifest = BTreeMap::new();
@@ -759,6 +924,7 @@ fn push_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
     if let Some(manifest_file) = existing.pointer("/files/codexify-manifest.json") {
         let old_manifest: BTreeMap<String, String> =
             serde_json::from_str(&gist_file_content(manifest_file)?)?;
+        record_exposed(paths, old_manifest.values().cloned(), left_out);
         for old_name in old_manifest.keys() {
             if !files.contains_key(old_name) {
                 files.insert(old_name.clone(), Value::Null);
@@ -877,11 +1043,17 @@ fn gh_api_input(gh: &Path, args: &[&str], body: &Value) -> Result<()> {
 }
 
 fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
-    let remote: BTreeSet<_> = allowed_files(snapshot)?.into_iter().collect();
+    let mut remote: BTreeSet<_> = allowed_files(snapshot)?.into_iter().collect();
     if remote.is_empty() {
         bail!("backup has no allow-listed files; local data was not changed");
     }
-    let local: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
+    let mut local: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
+    // Never backed up, so a restore neither deletes nor replaces them
+    let files: Vec<_> = local.iter().cloned().collect();
+    for file in ignored_files(&paths.codex, &files)?.files {
+        local.remove(&file);
+        remote.remove(&file);
+    }
     let mut changes = Vec::new();
     for path in &remote {
         ensure_restore_target(&paths.codex, path)?;
