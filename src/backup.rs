@@ -631,6 +631,7 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
             "credential argument",
         ),
     ];
+    let url_passwords = UrlPasswords::new()?;
     let mut findings = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry?;
@@ -649,9 +650,50 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
                     });
                 }
             }
+            if url_passwords.found_in(line) {
+                findings.push(SecretFinding {
+                    file: entry.path().strip_prefix(root)?.to_path_buf(),
+                    line: index + 1,
+                    kind: "password in a URL",
+                });
+            }
         }
     }
     Ok(findings)
+}
+
+/// `scheme://user:password@host`, as in `DATABASE_URL`. Documentation is full of
+/// them, so three kinds pass: a variable or a placeholder, a stand-in word such
+/// as "password", and a server on this machine or on example.com.
+struct UrlPasswords {
+    url: Regex,
+    stand_in: Regex,
+    harmless_host: Regex,
+}
+
+impl UrlPasswords {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            url: Regex::new(
+                r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:"'`<>\[\]]*:([^\s/@"'`<>]+)@([^\s/"'`<>]+)"#,
+            )?,
+            stand_in: Regex::new(concat!(
+                r"(?i)^(?:\$[({a-z_].*|\{.*|%[({s].*|\*+|x+|\.+|…|",
+                r"(?:(?:your|my|the|some|db)[-_]?)?(?:password|passwd|passw|pass|pwd|pw|secret|token|key)|",
+                r"change[-_]?(?:me|it)|example|placeholder|redacted|user|username|postgres|root|admin|guest|test)$",
+            ))?,
+            harmless_host: Regex::new(concat!(
+                r"(?i)^(?:localhost|127\.[0-9.]+|0\.0\.0\.0|(?:[a-z0-9-]+\.)*example(?:\.[a-z]+)?|",
+                r"host|hostname|sha256|\$[({a-z_].*|\{.*)(?::[^:]*)?(?:[?#,].*)?$",
+            ))?,
+        })
+    }
+
+    fn found_in(&self, line: &str) -> bool {
+        self.url.captures_iter(line).any(|parts| {
+            !self.stand_in.is_match(&parts[1]) && !self.harmless_host.is_match(&parts[2])
+        })
+    }
 }
 
 /// Git for the backup cache. The snapshot is stored byte for byte, and no
@@ -1469,6 +1511,48 @@ mod tests {
         )
         .unwrap();
         assert!(scan_secrets(temp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn secret_scan_finds_a_password_in_a_url() {
+        // FR-006 A connection string has no shape of its own, only its place.
+        let scan = |line: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            fs::write(temp.path().join("AGENTS.md"), line).unwrap();
+            scan_secrets(temp.path()).unwrap()
+        };
+        for line in [
+            "DATABASE_URL=postgres://app:hunter2horse@db.internal:5432/prod",
+            r#"args = ["postgresql://app:p%40ssw0rd@10.0.0.5/prod"]"#,
+            "mongodb+srv://app:Tr0ub4dor@cluster0.abcde.mongodb.net/?retryWrites=true",
+            "redis://:hunter2horse@cache.internal:6379",
+            "git clone https://bob:hunter2horse@git.internal/repo.git",
+            "postgres://user:password@localhost/dev postgres://app:hunter2horse@db.internal/prod",
+        ] {
+            let findings = scan(line);
+            assert_eq!(findings.len(), 1, "{line}");
+            assert_eq!(findings[0].kind, "password in a URL");
+        }
+        for line in [
+            "postgres://app:${DB_PASSWORD}@db.internal/prod",
+            "postgres://app:$DB_PASSWORD@db.internal/prod",
+            "postgres://app:$(cat pw)@db.internal/prod",
+            "postgres://app:{password}@db.internal/prod",
+            "postgres://app:%s@db.internal/prod",
+            "postgres://app:<password>@db.internal/prod",
+            "postgres://app:***@db.internal/prod",
+            "postgres://user:password@db.internal/prod",
+            "postgres://user:your-password@db.internal/prod",
+            "postgres://app:hunter2horse@localhost:5432/dev",
+            "postgres://app:hunter2horse@127.0.0.1/dev",
+            "https://bob:hunter2horse@example.com/",
+            "https://bob:hunter2horse@db.example.com:8080/",
+            "postgres://app:hunter2horse@${DB_HOST}:5432/prod",
+            "docker://registry.internal:5000/image@sha256:abcdef",
+            "see https://internal.dev:8080/users/@me and ssh://git@github.com/x/y",
+        ] {
+            assert!(scan(line).is_empty(), "{line}");
+        }
     }
 
     #[cfg(unix)]
