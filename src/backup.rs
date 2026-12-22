@@ -593,7 +593,12 @@ pub struct SecretFinding {
 
 pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
     let patterns = [
-        (Regex::new(r"sk-[A-Za-z0-9_-]{20,}")?, "OpenAI API key"),
+        // Not the end of a word: "risk-assessment-and-mitigation"
+        (
+            Regex::new(r"(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")?,
+            "OpenAI API key",
+        ),
+        (Regex::new(r"hf_[A-Za-z0-9]{30,}")?, "Hugging Face token"),
         (
             Regex::new(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")?,
             "GitHub token",
@@ -1497,6 +1502,9 @@ mod tests {
             r#"args = ["-y", "server", "--api-key", "abcdefghij0123456789"]"#,
             "see github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz",
             "glpat-abcdefghij0123456789",
+            // In two parts: whole, it looks real enough for GitHub to refuse the push
+            concat!("hf_", "abcdefghijklmnopqrstuvwxyzABCDEFGH"),
+            "OPENAI=sk-proj-abcdefghij0123456789",
             "xoxb-1234567890-abcdefghijkl",
             "-----BEGIN ENCRYPTED PRIVATE KEY-----",
         ] {
@@ -1507,7 +1515,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         fs::write(
             temp.path().join("config.toml"),
-            "bearer_token_env_var = \"GITHUB_TOKEN_FOR_CODEX\"\nUse the \"token\", \"password\" fields. Bearer tokens expire.\n",
+            "bearer_token_env_var = \"GITHUB_TOKEN_FOR_CODEX\"\nUse the \"token\", \"password\" fields. Bearer tokens expire.\nskills/risk-assessment-and-mitigation/SKILL.md\n",
         )
         .unwrap();
         assert!(scan_secrets(temp.path()).unwrap().is_empty());
