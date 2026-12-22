@@ -882,3 +882,406 @@ fn an_interrupted_restore_does_not_turn_on_what_the_user_turned_off() {
     assert!(world.read("config.toml").unwrap().contains("notify"));
     world.ok(PUSH);
 }
+
+/// A small generator, so that a failure is replayed from its seed.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+impl World {
+    /// Every file that a backup may hold, with its content.
+    fn local_files(&self) -> BTreeMap<String, String> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![self.codex.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    if name != ".git" {
+                        folders.push(entry.path());
+                    }
+                } else if !name.starts_with(".codexify-tmp-") {
+                    let relative = entry.path().strip_prefix(&self.codex).unwrap().to_owned();
+                    if relative != Path::new(".gitignore") {
+                        files.insert(
+                            relative.to_str().unwrap().to_owned(),
+                            fs::read_to_string(entry.path()).unwrap(),
+                        );
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    /// What git itself says about the real files, where they are.
+    fn excluded_by_git<'a>(&self, names: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+        let own = self.temp.path().join("own.git");
+        if !own.exists() {
+            self.git(self.temp.path(), &["init", "--quiet", "--bare", "own.git"]);
+        }
+        let names: Vec<_> = names.cloned().collect();
+        let mut excluded = BTreeSet::new();
+        let real = fs::canonicalize(&self.codex).unwrap();
+        // The Codex home on its own, the skill that is a checkout, and the
+        // checkout around the Codex home
+        for (directory, below, own) in [
+            (self.codex.clone(), "", Some(&own)),
+            (self.codex.join("skills/a"), "skills/a/", None),
+            (real.parent().unwrap().to_path_buf(), "", None),
+        ] {
+            if own.is_none() && !directory.join(".git").exists() {
+                continue;
+            }
+            let above = if own.is_none() && below.is_empty() {
+                format!("{}/", real.file_name().unwrap().to_str().unwrap())
+            } else {
+                String::new()
+            };
+            let mut command = Command::new("git");
+            self.environment(&mut command);
+            if let Some(own) = own {
+                command
+                    .env("GIT_DIR", own)
+                    .env("GIT_WORK_TREE", &directory)
+                    .args(["-c", "core.bare=false"]);
+            }
+            let input: String = names
+                .iter()
+                .filter_map(|name| name.strip_prefix(below))
+                .map(|name| format!("{above}{name}\0"))
+                .collect();
+            let list = self.temp.path().join("names");
+            fs::write(&list, input).unwrap();
+            let output = command
+                .args(["check-ignore", "--no-index", "--stdin", "-z"])
+                .current_dir(&directory)
+                .stdin(fs::File::open(list).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.code().is_some_and(|code| code < 2),
+                "{}",
+                said(&output)
+            );
+            excluded.extend(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .split_terminator('\0')
+                    .map(|name| format!("{below}{}", name.strip_prefix(&above).unwrap())),
+            );
+        }
+        excluded
+    }
+
+    /// The versions of the backup after `known`, and how many there are.
+    fn versions_after(&self, known: &mut usize) -> Vec<BTreeMap<String, String>> {
+        if self.backend == Backend::Gist {
+            *known += 1;
+            let gist = self.gist();
+            return vec![
+                self.published()
+                    .into_iter()
+                    .map(|name| {
+                        let flat: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+                        let content = gist["files"][format!("codexify-{flat}")]["content"]
+                            .as_str()
+                            .unwrap();
+                        let content = (0..content.len() / 2)
+                            .map(|at| u8::from_str_radix(&content[at * 2..][..2], 16).unwrap())
+                            .collect();
+                        (name, String::from_utf8(content).unwrap())
+                    })
+                    .collect(),
+            ];
+        }
+        let commits = self.git(&self.remote(), &["rev-list", "--reverse", "--all"]);
+        let new: Vec<_> = commits.lines().skip(*known).collect();
+        *known += new.len();
+        new.into_iter()
+            .map(|commit| {
+                let listed = self.git(
+                    &self.remote(),
+                    &["ls-tree", "-r", "--name-only", "-z", commit],
+                );
+                listed
+                    .split_terminator('\0')
+                    .map(|path| {
+                        let content = self.git(
+                            &self.remote(),
+                            &["cat-file", "blob", &format!("{commit}:{path}")],
+                        );
+                        (path.strip_prefix("codex/").unwrap().to_owned(), content)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn is_restoring(&self) -> bool {
+        fs::read_to_string(self.state.join("state.json"))
+            .is_ok_and(|state| state.contains("restoring"))
+    }
+
+    /// The copies that Codexify keeps of what it replaces.
+    fn kept_copies(&self) -> BTreeSet<String> {
+        fs::read_dir(self.state.join("backups"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| fs::read_to_string(entry.unwrap().path()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// One life of a Codex home. Returns how many pushes and restores succeeded.
+fn live(seed: u64, steps: usize) -> (usize, usize) {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    for _ in 0..8 {
+        random.below(2);
+    }
+    let mut world = World::unconfigured(BACKENDS[usize::from(random.below(3) == 0)]);
+    let around = random.below(2) == 0;
+    if around {
+        let real = world.home.join("dotfiles/linked");
+        fs::create_dir_all(&real).unwrap();
+        fs::remove_dir(&world.codex).unwrap();
+        std::os::unix::fs::symlink(&real, &world.codex).unwrap();
+        world.git(&world.home.join("dotfiles"), &["init", "--quiet"]);
+        world.codex = world.home.join(".codex");
+    }
+    world.configure();
+    world.put("AGENTS.md", "# Agents");
+    fs::create_dir_all(world.codex.join("skills/a")).unwrap();
+    world.git(&world.codex.join("skills/a"), &["init", "--quiet"]);
+    let hook = world.remote().join("hooks/pre-receive");
+
+    let folders = [
+        "skills/a",
+        "skills/a/sub",
+        "skills/b",
+        "skills/é",
+        "hooks",
+        "skills",
+    ];
+    let leaves = [
+        "file",
+        ".env",
+        "x.log",
+        "keep.log",
+        "data/one",
+        "data/b/two",
+        "SKILL.md",
+        "é.log",
+    ];
+    let rules = [
+        ".env\n",
+        "*.log\n",
+        "*.log\n!keep.log\n",
+        "data/\n",
+        "/skills/a/.env\n",
+        "sub/.env\n",
+        "*\n!SKILL.md\n!.gitignore\n",
+        "!.env\n",
+        "é*\n",
+        "/linked/skills/b/\n",
+        "",
+    ];
+    let mut places = vec![
+        world.codex.join(".gitignore"),
+        world.codex.join("skills/.gitignore"),
+        world.codex.join("skills/a/.gitignore"),
+        world.codex.join("skills/a/sub/.gitignore"),
+        world.codex.join("skills/b/.gitignore"),
+        world.codex.join("skills/a/.git/info/exclude"),
+        world.home.join("global-ignore"),
+    ];
+    if around {
+        places.push(world.home.join("dotfiles/.gitignore"));
+        places.push(world.home.join("dotfiles/.git/info/exclude"));
+    }
+    world.global_rules("");
+
+    let mut known = 0;
+    let mut published = BTreeSet::new();
+    let mut interrupted = BTreeSet::new();
+    let (mut pushes, mut pulls) = (0, 0);
+    for step in 0..steps {
+        let rules_now: Vec<_> = places
+            .iter()
+            .filter_map(|place| Some((place, fs::read_to_string(place).ok()?)))
+            .collect();
+        let context = format!(
+            "seed {seed}, step {step}, {:?}, {rules_now:#?}",
+            world.backend
+        );
+        match random.below(12) {
+            0..4 => {
+                for _ in 0..3 {
+                    let name = format!("{}/{}", random.pick(&folders), random.pick(&leaves));
+                    world.put(&name, &format!("content {step} of {name}"));
+                }
+            }
+            4 => {
+                let files: Vec<_> = world.local_files().into_keys().collect();
+                let name = &files[random.below(files.len())];
+                let path = world.codex.join(name);
+                if name.ends_with("/file") {
+                    fs::rename(&path, path.with_file_name("FILE")).unwrap();
+                } else if name != "AGENTS.md" {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            5 | 6 => {
+                let place = &places[random.below(places.len())];
+                if random.below(4) == 0 && place.exists() {
+                    fs::remove_file(place).unwrap();
+                } else {
+                    let rule = random.pick(&rules);
+                    // A checkout that ignores the whole Codex home has its own test
+                    if !(rule.starts_with("*\n")
+                        && place.starts_with(world.home.join("dotfiles"))
+                        && !place.starts_with(fs::canonicalize(&world.codex).unwrap()))
+                    {
+                        write(place, rule);
+                    }
+                }
+            }
+            7..9 => {
+                let refused = world.backend == Backend::Repo && random.below(4) == 0;
+                if refused {
+                    write(&hook, "#!/bin/sh\nexit 1\n");
+                    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let files = world.local_files();
+                let excluded = world.excluded_by_git(files.keys());
+                let killed = random.below(5) == 0;
+                let (success, said) = if killed {
+                    let delay = Duration::from_millis(random.below(600) as u64);
+                    let start = Instant::now();
+                    kill(&world, PUSH, || start.elapsed() > delay);
+                    let _ = fs::remove_file(world.temp.path().join("request.json"));
+                    (false, String::new())
+                } else {
+                    world.run(PUSH)
+                };
+                if refused {
+                    let _ = fs::remove_file(&hook);
+                }
+                assert!(
+                    success
+                        || refused
+                        || killed
+                        || said.contains("interrupted")
+                        || said.contains("git ignores every"),
+                    "{context}: {said}"
+                );
+                pushes += usize::from(success);
+                if killed && world.backend == Backend::Gist {
+                    continue;
+                }
+                if !success && !killed {
+                    let before = known;
+                    if world.backend == Backend::Repo {
+                        world.versions_after(&mut known);
+                    }
+                    assert_eq!(before, known, "{context}: a failed push published");
+                    continue;
+                }
+                for version in world.versions_after(&mut known) {
+                    for (name, content) in &version {
+                        assert!(!excluded.contains(name), "{context}: published {name}");
+                        published.insert(content.clone());
+                    }
+                    let complete: BTreeSet<_> = files
+                        .keys()
+                        .filter(|name| !excluded.contains(*name))
+                        .cloned()
+                        .collect();
+                    let version: BTreeSet<_> = version.into_keys().collect();
+                    assert_eq!(version, complete, "{context}: incomplete");
+                }
+            }
+            _ => {
+                let before = world.local_files();
+                let mut excluded = world.excluded_by_git(before.keys());
+                excluded.extend(
+                    interrupted
+                        .iter()
+                        .filter(|name| before.contains_key(*name))
+                        .cloned(),
+                );
+                let (mut success, mut said) = (false, String::from("killed"));
+                match random.below(4) {
+                    0 => {
+                        let delay = Duration::from_millis(random.below(400) as u64);
+                        let start = Instant::now();
+                        kill(&world, PULL, || start.elapsed() > delay);
+                        if world.is_restoring() {
+                            interrupted.clone_from(&excluded);
+                        }
+                    }
+                    1 => {
+                        (success, said) = world.run(&["backup", "pull", "--yes", "--additive"]);
+                    }
+                    _ => (success, said) = world.run(PULL),
+                }
+                let after = world.local_files();
+                let copies = world.kept_copies();
+                for (name, content) in &before {
+                    if excluded.contains(name) {
+                        assert_eq!(after.get(name), Some(content), "{context}: {name}\n{said}");
+                    }
+                    assert!(
+                        after.get(name) == Some(content)
+                            || published.contains(content)
+                            || copies.contains(content),
+                        "{context}: lost {name}\n{said}"
+                    );
+                }
+                if success {
+                    pulls += 1;
+                    interrupted.clear();
+                    let still = world.excluded_by_git(excluded.iter());
+                    assert_eq!(still, excluded, "{context}: no longer ignored\n{said}");
+                    assert!(!world.is_restoring(), "{context}");
+                }
+            }
+        }
+    }
+    (pushes, pulls)
+}
+
+#[test]
+fn no_excluded_file_is_published_and_no_file_is_lost_whatever_happens() {
+    // FR-006 the two promises of a backup, on random trees, rules, refused
+    // pushes and killed restores. CODEXIFY_TEST_LIVES asks for more of them, and
+    // CODEXIFY_TEST_SEED for one again.
+    let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
+    if let Some(seed) = number("CODEXIFY_TEST_SEED") {
+        live(seed, 40);
+        return;
+    }
+    let lives = number("CODEXIFY_TEST_LIVES").unwrap_or(4);
+    let (mut pushes, mut pulls) = (0, 0);
+    for seed in 1..=lives {
+        let done = live(seed, 40);
+        pushes += done.0;
+        pulls += done.1;
+    }
+    let lives = usize::try_from(lives).unwrap();
+    assert!(pushes >= lives && pulls >= lives, "{pushes} {pulls}");
+}
