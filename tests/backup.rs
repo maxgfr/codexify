@@ -69,9 +69,11 @@ impl World {
                 self.script(
                     "gh",
                     &format!(
-                        "if [ \"$2\" = --method ]; then /bin/cat > '{}'; else /bin/cat '{}'; fi",
-                        self.temp.path().join("request.json").display(),
-                        self.temp.path().join("gist.json").display()
+                        "cd '{}'\ncase \"$2\" in\n--method) exec /bin/cat > request.json;;\n\
+                         */commits*) exec /bin/cat commits.json;;\n\
+                         gists/*/*) exec /bin/cat \"revision-${{2##*/}}.json\";;\n\
+                         *) exec /bin/cat gist.json;;\nesac",
+                        self.temp.path().display(),
                     ),
                 );
                 self.ok(&["backup", "init", "gist", "abc"]);
@@ -180,12 +182,20 @@ impl World {
         self.git(&work, &["push", "--quiet", "origin", "HEAD"]);
     }
 
+    /// Give the gist a new version. The earlier ones stay, as on GitHub.
     fn write_gist(&self, content: &Value) {
-        fs::write(
-            self.temp.path().join("gist.json"),
-            serde_json::to_vec(content).unwrap(),
-        )
-        .unwrap();
+        let path = |name: &str| self.temp.path().join(name);
+        let mut history: Vec<Value> = fs::read(path("commits.json"))
+            .map(|raw| serde_json::from_slice(&raw).unwrap())
+            .unwrap_or_default();
+        let version = format!("v{}", history.len());
+        history.insert(0, json!({"version": version}));
+        let mut content = content.clone();
+        content["history"] = json!(history);
+        let bytes = serde_json::to_vec(&content).unwrap();
+        fs::write(path(&format!("revision-{version}.json")), &bytes).unwrap();
+        fs::write(path("gist.json"), bytes).unwrap();
+        fs::write(path("commits.json"), serde_json::to_vec(&history).unwrap()).unwrap();
     }
 
     fn gist(&self) -> Value {
@@ -1151,6 +1161,61 @@ fn an_exposed_file_is_reported_when_its_skill_has_nothing_else() {
         ] {
             assert!(said.contains("history"), "{backend:?} {said}");
         }
+    }
+}
+
+#[test]
+fn an_exposed_file_is_reported_when_only_an_earlier_version_of_the_gist_has_it() {
+    // FR-006 only the current manifest was read.
+    let world = World::new(Backend::Gist);
+    let before = world.gist();
+    world.publish_as_before("skills/x/.env", "exposed");
+    world.write_gist(&before);
+    world.put("AGENTS.md", "# Agents");
+    world.put("skills/x/.gitignore", ".env\n");
+    // GitHub does not answer about it: the push goes on, and says so
+    let version = world.temp.path().join("revision-v1.json");
+    let away = world.temp.path().join("away.json");
+    fs::rename(&version, &away).unwrap();
+    for said in [world.ok(PUSH), world.ok(&["backup", "status"])] {
+        assert!(said.contains("Not checked for ignored files"), "{said}");
+        assert!(!said.contains("WARNING"), "{said}");
+    }
+    fs::rename(&away, &version).unwrap();
+    let pushed = world.ok(PUSH);
+    assert!(
+        pushed.contains("WARNING") && pushed.contains("  skills/x/.env\n"),
+        "{pushed}"
+    );
+    assert!(!pushed.contains("Not checked"), "{pushed}");
+    // An automatic push makes no request for this, and has none to make
+    for version in 0..4 {
+        fs::remove_file(world.temp.path().join(format!("revision-v{version}.json"))).unwrap();
+    }
+    let commits = world.temp.path().join("commits.json");
+    fs::rename(&commits, &away).unwrap();
+    let pushed = world.ok(&["backup", "push", "--timeout", "30"]);
+    assert!(!pushed.contains("Not checked"), "{pushed}");
+    fs::rename(&away, &commits).unwrap();
+}
+
+#[test]
+fn an_exposed_file_is_reported_when_its_rule_comes_late() {
+    // FR-006 by then, it was neither here nor in the last version.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.env", "exposed");
+        world.ok(PUSH);
+        fs::remove_dir_all(world.codex.join("skills")).unwrap();
+        world.ok(PUSH);
+        world.ok(PUSH);
+        world.global_rules(".env\n");
+        let pushed = world.ok(PUSH);
+        assert!(
+            pushed.contains("WARNING") && pushed.contains("  skills/x/.env\n"),
+            "{backend:?} {pushed}"
+        );
     }
 }
 

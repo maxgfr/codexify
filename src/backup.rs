@@ -69,6 +69,25 @@ pub struct PushOutcome {
     /// keeps them, so this is only cleared by configuring a backup again.
     #[serde(default)]
     pub exposed: BTreeSet<String>,
+    #[serde(default)]
+    pub gist: GistHistory,
+}
+
+/// What is known of the earlier versions of a gist. Each is a request of its own,
+/// so it is made once.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct GistHistory {
+    /// Every name in them
+    #[serde(default)]
+    names: BTreeSet<String>,
+    /// The versions up to this one are in `names` or in `unchecked`
+    #[serde(default)]
+    seen: Option<String>,
+    #[serde(default)]
+    unchecked: Vec<String>,
+    /// There are versions that could not even be listed
+    #[serde(default)]
+    unlisted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,6 +127,17 @@ impl PushOutcome {
     }
 
     fn print_ignored(&self, target: &str) {
+        if self.gist.unlisted || !self.gist.unchecked.is_empty() {
+            println!(
+                "Not checked for ignored files: {} of this gist. 'codexify backup push' checks \
+                 them when GitHub answers.",
+                if self.gist.unlisted {
+                    "earlier versions".to_owned()
+                } else {
+                    format!("{} earlier version(s)", self.gist.unchecked.len())
+                }
+            );
+        }
         if !self.left_out.is_empty() {
             println!("Not backed up, because git ignores it; it stays on this machine:");
             print_list(&self.left_out);
@@ -379,7 +409,7 @@ fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<
     }
     match config.backend {
         Backend::Repo => push_repo(&source, config, &snapshot, bounded),
-        Backend::Gist => push_gist(&source, config, &snapshot),
+        Backend::Gist => push_gist(&source, config, &snapshot, bounded),
     }
 }
 
@@ -1080,7 +1110,92 @@ fn remove_stale_locks(git_directory: &Path) {
     }
 }
 
-fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path) -> Result<()> {
+/// The names in every version of the gist that could be read. An automatic push
+/// has a few seconds and makes no request for this: what it leaves is reported,
+/// and the next push by hand goes on with it.
+fn names_in_history(
+    paths: &Paths,
+    gh: &Path,
+    target: &str,
+    gist: &Value,
+    manifest: &BTreeMap<String, String>,
+    bounded: bool,
+) -> BTreeSet<String> {
+    const PAGE: usize = 100;
+    const VERSIONS_PER_PUSH: usize = 100;
+    let request = |path: &str| -> Result<Value> {
+        let path = format!("gists/{target}/{path}");
+        Ok(serde_json::from_str(&command::output(
+            gh,
+            &["api", &path],
+            None,
+        )?)?)
+    };
+    let versions = |list: &Value| -> Option<Vec<String>> {
+        list.as_array()?
+            .iter()
+            .map(|entry| Some(entry.get("version")?.as_str()?.to_owned()))
+            .collect()
+    };
+    let mut history = PushOutcome::load(paths).gist;
+    history.names.extend(manifest.values().cloned());
+    // The newest first. That one is `gist` itself.
+    let mut listed = gist.get("history").and_then(&versions).unwrap_or_default();
+    let current = listed.first().cloned();
+    let mut end = listed
+        .iter()
+        .position(|version| Some(version) == history.seen.as_ref());
+    if end.is_none() && !bounded {
+        let mut all = Vec::new();
+        for page in 1.. {
+            let Some(mut more) = request(&format!("commits?per_page={PAGE}&page={page}"))
+                .ok()
+                .and_then(|list| versions(&list))
+            else {
+                break;
+            };
+            let last = more.len() < PAGE;
+            all.append(&mut more);
+            end = all
+                .iter()
+                .position(|version| Some(version) == history.seen.as_ref())
+                .or(last.then_some(all.len()));
+            if end.is_some() {
+                listed = all;
+                break;
+            }
+        }
+    }
+    history.unlisted = end.is_none() || listed.is_empty();
+    if let Some(end) = end
+        && let Some(newest) = listed.first()
+    {
+        history.seen = Some(newest.clone());
+        let mut unchecked = listed[..end].to_vec();
+        unchecked.retain(|version| Some(version) != current.as_ref());
+        unchecked.append(&mut history.unchecked);
+        history.unchecked = unchecked;
+    }
+    let budget = if bounded { 0 } else { VERSIONS_PER_PUSH };
+    for _ in 0..budget.min(history.unchecked.len()) {
+        let names = request(&history.unchecked[0]).and_then(|gist| manifest_of(&gist));
+        let Ok(names) = names else { break };
+        history.names.extend(names.into_values());
+        history.unchecked.remove(0);
+    }
+    PushOutcome::update(paths, |outcome| outcome.gist = history.clone());
+    history.names
+}
+
+/// Flat name to path. Empty when a version of the gist has none.
+fn manifest_of(gist: &Value) -> Result<BTreeMap<String, String>> {
+    match gist.pointer("/files/codexify-manifest.json") {
+        Some(file) => Ok(serde_json::from_str(&gist_file_content(file)?)?),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: bool) -> Result<()> {
     let gh = command::find("gh").context("gh was not found in PATH")?;
     let mut files = Map::new();
     let mut manifest = BTreeMap::new();
@@ -1120,22 +1235,27 @@ fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path) -> Result<
     } else if existing["files"].get(GIST_EXECUTABLES).is_some() {
         files.insert(GIST_EXECUTABLES.to_owned(), Value::Null);
     }
-    if let Some(manifest_file) = existing.pointer("/files/codexify-manifest.json") {
-        let old_manifest: BTreeMap<String, String> =
-            serde_json::from_str(&gist_file_content(manifest_file)?)?;
-        source.record_exposed(old_manifest.values().cloned(), |directory| {
-            let path = manifest_name(&directory.join(RULE_FILE))?;
-            old_manifest
-                .iter()
-                .find(|(_, relative)| **relative == path)
-                .and_then(|(flat, _)| existing["files"].get(flat))
-                .map(|file| hex_decode(&gist_file_content(file)?))
-                .transpose()
-        })?;
-        for old_name in old_manifest.keys() {
-            if !files.contains_key(old_name) {
-                files.insert(old_name.clone(), Value::Null);
-            }
+    let old_manifest = manifest_of(&existing)?;
+    let published = names_in_history(
+        source.paths,
+        &gh,
+        &config.target,
+        &existing,
+        &old_manifest,
+        bounded,
+    );
+    source.record_exposed(published.into_iter(), |directory| {
+        let path = manifest_name(&directory.join(RULE_FILE))?;
+        old_manifest
+            .iter()
+            .find(|(_, relative)| **relative == path)
+            .and_then(|(flat, _)| existing["files"].get(flat))
+            .map(|file| hex_decode(&gist_file_content(file)?))
+            .transpose()
+    })?;
+    for old_name in old_manifest.keys() {
+        if !files.contains_key(old_name) {
+            files.insert(old_name.clone(), Value::Null);
         }
     }
     let body = json!({"description": "Codex configuration backup by Codexify", "files": files});
