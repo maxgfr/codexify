@@ -87,7 +87,7 @@ codexify notify off
 - it sets Codex's terminal method to `bel` with condition `always`, so Ghostty marks the originating tab even when another tab is active;
 - it replaces fragile commands such as `notify = ["node", "~/.codex/notify.mjs"]` with the absolute installed path to `codexify notify emit`.
 
-It also appends an asynchronous `PermissionRequest` hook to `~/.codex/hooks.json`. The hook only displays a notification: it emits no allow/deny decision, so the normal approval prompt continues. Existing hooks and the previous `notify` callback (including Codex Desktop callbacks) are preserved; Codexify chains the callback while enabled and restores it on `notify off`.
+It also appends an asynchronous `PermissionRequest` hook to `~/.codex/hooks.json`. The hook only displays a notification: it emits no allow/deny decision, so the normal approval prompt continues. Existing hooks and the previous `notify` callback (including Codex Desktop callbacks) are preserved; Codexify chains the callback while enabled and restores it on `notify off`. A setting you changed in the meantime is yours and stays as it is.
 
 Codex requires changed non-managed hooks to be reviewed. After enabling notifications, open `/hooks` in Codex and trust the Codexify entry if prompted. This follows the [official hook trust flow](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks). The underlying keys are documented in the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
 

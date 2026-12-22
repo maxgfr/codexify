@@ -1,5 +1,5 @@
 use crate::codex_config;
-use crate::fsutil::{atomic_write, read_or_empty};
+use crate::fsutil::{atomic_write, ensure_replaceable, read_or_empty};
 use crate::models::{self, Catalog, Selector, Source};
 use crate::paths::Paths;
 use crate::state::ManagedState;
@@ -188,8 +188,9 @@ pub fn use_target(paths: &Paths, target: &str, effort: Option<&str>) -> Result<(
 
     let mut state = ManagedState::load(paths)?;
     let mut doc = codex_config::load(paths)?;
-    codex_config::capture(doc.get("model"), &mut state.model);
-    codex_config::capture(doc.get("model_reasoning_effort"), &mut state.effort);
+    codex_config::capture_key(&doc, "model", &mut state.model);
+    codex_config::capture_key(&doc, "model_reasoning_effort", &mut state.effort);
+    ensure_replaceable(&paths.config())?;
     state.save(paths)?;
     codex_config::replace_value(&mut doc["model"], codex_config::string_item(model));
     if let Some(value) = effort {

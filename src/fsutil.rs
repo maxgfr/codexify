@@ -37,21 +37,28 @@ pub fn backup_before_write(path: &Path, state_dir: &Path) -> Result<Option<PathB
     Ok(Some(target))
 }
 
-pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
-    let metadata = match path.symlink_metadata() {
+/// The metadata of a file `atomic_write` may replace, or an error. Callers that
+/// record state before they write check first: a refused write must not leave
+/// the state saying otherwise.
+pub fn ensure_replaceable(path: &Path) -> Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
         Ok(metadata) if !metadata.is_file() => {
             anyhow::bail!("refusing to replace a non-regular file: {}", path.display());
         }
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
+    if path.is_file() && fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    let metadata = ensure_replaceable(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    if path.exists() && fs::read(path).ok().as_deref() == Some(bytes) {
-        return Ok(());
     }
     backup_before_write(path, state_dir)?;
     let parent = path.parent().context("target has no parent directory")?;

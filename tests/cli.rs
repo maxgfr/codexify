@@ -1489,3 +1489,114 @@ fn ordinary_passthrough_never_starts_model_discovery() {
     assert!(!sandbox.state.exists());
     assert!(!sandbox.codex.join("config.toml").exists());
 }
+
+#[test]
+fn notify_off_keeps_what_the_user_changed_since() {
+    // FR-002 only values Codexify wrote are Codexify's to take back.
+    let sandbox = Sandbox::new();
+    let config = sandbox.codex.join("config.toml");
+    fs::write(
+        &config,
+        "notify = [\"/bin/old\"]\n\n[tui]\nanimations = false\n",
+    )
+    .unwrap();
+    sandbox.command().args(["notify", "on"]).assert().success();
+    let edited = fs::read_to_string(&config)
+        .unwrap()
+        .lines()
+        .map(|line| match line.split(" =").next() {
+            Some("notify") => "notify = [\"/bin/new\"]".to_owned(),
+            Some("notification_condition") => "notification_condition = \"unfocused\"".to_owned(),
+            Some("notifications") => line.replace(']', ", \"mine\"]"),
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config, edited).unwrap();
+
+    let after = |sandbox: &Sandbox| -> toml_edit::DocumentMut {
+        fs::read_to_string(sandbox.codex.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    // Enabling again adopts the new callback instead of the one it replaced
+    sandbox.command().args(["notify", "on"]).assert().success();
+    sandbox.command().args(["notify", "off"]).assert().success();
+    let doc = after(&sandbox);
+    assert_eq!(doc["notify"][0].as_str(), Some("/bin/new"));
+
+    sandbox.command().args(["notify", "on"]).assert().success();
+    let raw = fs::read_to_string(&config).unwrap();
+    let raw = raw
+        .lines()
+        .map(|line| match line.split(" =").next() {
+            Some("notify") => "notify = [\"/bin/newer\"]".to_owned(),
+            Some("notification_method") => "notification_method = \"osc9\"".to_owned(),
+            Some("notifications") => {
+                "notifications = [\"agent-turn-complete\", \"approval-requested\", \"mine\", \"more\"]"
+                    .to_owned()
+            }
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config, raw).unwrap();
+    sandbox.command().args(["notify", "off"]).assert().success();
+    let doc = after(&sandbox);
+    assert_eq!(doc["notify"][0].as_str(), Some("/bin/newer"));
+    assert_eq!(doc["tui"]["notification_method"].as_str(), Some("osc9"));
+    let events: Vec<_> = doc["tui"]["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(events, ["mine", "more"]);
+}
+
+#[test]
+fn a_refused_symbolic_link_leaves_no_half_enabled_state() {
+    // FR-002 a refused write must not read as enabled, nor block purge.
+    for name in ["config.toml", "hooks.json"] {
+        let sandbox = Sandbox::new();
+        let target = sandbox.temp.path().join("dotfile");
+        fs::write(&target, if name == "hooks.json" { "{}" } else { "" }).unwrap();
+        std::os::unix::fs::symlink(&target, sandbox.codex.join(name)).unwrap();
+        for arguments in [["notify", "on"], ["use", "quality"]] {
+            if name == "hooks.json" && arguments[0] == "use" {
+                continue;
+            }
+            sandbox
+                .command()
+                .args(arguments)
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("non-regular file"));
+        }
+        sandbox
+            .command()
+            .args(["notify", "status"])
+            .assert()
+            .success()
+            .stdout(predicates::str::starts_with("off"));
+        assert_eq!(
+            sandbox.codex.join("config.toml").is_symlink(),
+            name == "config.toml"
+        );
+        sandbox.command().arg("purge").assert().success();
+        assert!(!sandbox.state.exists());
+    }
+}
+
+#[test]
+fn reset_restores_the_comment_of_a_removed_setting() {
+    // FR-001 selecting a model without an effort removes the effort key.
+    let sandbox = Sandbox::new();
+    let config = sandbox.codex.join("config.toml");
+    let original = "model = \"mine\"\n# cheap on purpose\nmodel_reasoning_effort = \"low\" # keep\n\n[tui]\nx = 1\n";
+    fs::write(&config, original).unwrap();
+    sandbox.command().args(["use", "other"]).assert().success();
+    sandbox.command().arg("reset").assert().success();
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+}

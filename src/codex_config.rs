@@ -25,6 +25,18 @@ pub fn capture(item: Option<&Item>, original: &mut OriginalToml) {
     original.value = item.map(ToString::to_string);
 }
 
+/// `capture` for a root key that may be removed, so its comments come back too.
+pub fn capture_key(doc: &DocumentMut, key: &str, original: &mut OriginalToml) {
+    if original.captured {
+        return;
+    }
+    capture(doc.get(key), original);
+    original.key_prefix = doc
+        .key(key)
+        .and_then(|key| key.leaf_decor().prefix()?.as_str())
+        .map(str::to_owned);
+}
+
 pub fn restore_key(doc: &mut DocumentMut, key: &str, original: &mut OriginalToml) -> Result<()> {
     if !original.captured {
         return Ok(());
@@ -33,13 +45,19 @@ pub fn restore_key(doc: &mut DocumentMut, key: &str, original: &mut OriginalToml
         Some(raw) => {
             let wrapper = format!("value ={raw}\n");
             let parsed = wrapper.parse::<DocumentMut>()?;
+            let removed = doc.get(key).is_none();
             doc[key] = parsed["value"].clone();
+            if let Some(prefix) = original.key_prefix.take().filter(|_| removed)
+                && let Some(mut key) = doc.key_mut(key)
+            {
+                key.leaf_decor_mut().set_prefix(prefix);
+            }
         }
         None => {
             doc.remove(key);
         }
     }
-    original.captured = false;
+    *original = OriginalToml::default();
     Ok(())
 }
 

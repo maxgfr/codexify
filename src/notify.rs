@@ -1,9 +1,9 @@
 use crate::codex_config;
 use crate::command;
-use crate::fsutil::{atomic_write, read_or_empty};
+use crate::fsutil::{atomic_write, ensure_replaceable, read_or_empty};
 use crate::hooks;
 use crate::paths::Paths;
-use crate::state::ManagedState;
+use crate::state::{ManagedState, OriginalToml};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -11,6 +11,9 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use toml_edit::{Array, Item, Value as TomlValue};
 
+const EVENTS: [&str; 2] = ["agent-turn-complete", "approval-requested"];
+const METHOD: &str = "bel";
+const CONDITION: &str = "always";
 const STATUS_MESSAGE: &str = "Codexify Action Required notification";
 const HOOK_ARGS: &[&str] = &["notify", "emit", "--source", "hook"];
 const CALLBACK_ARGS: &[&str] = &["notify", "emit", "--source", "codex"];
@@ -23,7 +26,12 @@ pub fn on(paths: &Paths, executable: &std::path::Path) -> Result<()> {
     let mut doc = codex_config::load(paths)?;
     codex_config::ensure_table(&doc, "tui")?;
     // Do not capture an orphaned Codexify callback as the user's previous callback.
+    // One set since the last `notify on` is the user's too, and replaces the
+    // callback captured then.
     let previous = doc.get("notify").filter(|item| !is_owned_callback(item));
+    if !doc.get("notify").is_some_and(is_owned_callback) {
+        state.notify = OriginalToml::default();
+    }
     codex_config::capture(previous, &mut state.notify);
     if !state.tui_notifications.captured {
         state.tui_table_existed = doc.get("tui").is_some();
@@ -40,6 +48,18 @@ pub fn on(paths: &Paths, executable: &std::path::Path) -> Result<()> {
         .get("tui")
         .and_then(|item| item.get("notification_condition"))
         .cloned();
+    for (current, written, original) in [
+        (&current_method, METHOD, &mut state.tui_notification_method),
+        (
+            &current_condition,
+            CONDITION,
+            &mut state.tui_notification_condition,
+        ),
+    ] {
+        if current.as_ref().and_then(Item::as_str) != Some(written) {
+            *original = OriginalToml::default();
+        }
+    }
     codex_config::capture(current_tui.as_ref(), &mut state.tui_notifications);
     codex_config::capture(current_method.as_ref(), &mut state.tui_notification_method);
     codex_config::capture(
@@ -47,6 +67,8 @@ pub fn on(paths: &Paths, executable: &std::path::Path) -> Result<()> {
         &mut state.tui_notification_condition,
     );
     let hooks = build_hook_document(paths, executable)?;
+    ensure_replaceable(&paths.config())?;
+    ensure_replaceable(&paths.hooks())?;
     state.notifications_enabled = true;
     state.save(paths)?;
 
@@ -64,11 +86,11 @@ pub fn on(paths: &Paths, executable: &std::path::Path) -> Result<()> {
     );
     codex_config::replace_value(
         &mut doc["tui"]["notification_method"],
-        codex_config::string_item("bel"),
+        codex_config::string_item(METHOD),
     );
     codex_config::replace_value(
         &mut doc["tui"]["notification_condition"],
-        codex_config::string_item("always"),
+        codex_config::string_item(CONDITION),
     );
     codex_config::save(paths, &doc)?;
     write_hook_document(paths, &hooks)?;
@@ -82,7 +104,7 @@ fn merged_notifications(item: Option<&Item>) -> Item {
         return item.cloned().expect("the notifications item is present");
     }
     let mut result = item.and_then(Item::as_array).cloned().unwrap_or_default();
-    for required in ["agent-turn-complete", "approval-requested"] {
+    for required in EVENTS {
         if !result.iter().any(|value| value.as_str() == Some(required)) {
             result.push(required);
         }
@@ -140,23 +162,38 @@ pub(crate) fn restore_config(
     {
         codex_config::ensure_table(doc, "tui")?;
     }
-    if !state.notify.captured && owned {
-        doc.remove("notify");
+    // A value that is no longer the one Codexify wrote was changed since by the
+    // user: it stays, and what was captured is out of date.
+    if owned {
+        if !state.notify.captured {
+            doc.remove("notify");
+        }
+        codex_config::restore_key(doc, "notify", &mut state.notify)?;
     }
-    codex_config::restore_key(doc, "notify", &mut state.notify)?;
-    codex_config::restore_table_key(doc, "tui", "notifications", &mut state.tui_notifications)?;
-    codex_config::restore_table_key(
-        doc,
-        "tui",
-        "notification_method",
-        &mut state.tui_notification_method,
-    )?;
-    codex_config::restore_table_key(
-        doc,
-        "tui",
-        "notification_condition",
-        &mut state.tui_notification_condition,
-    )?;
+    if state.tui_notifications.captured {
+        restore_notifications(doc, &mut state.tui_notifications)?;
+    }
+    for (key, written, original) in [
+        (
+            "notification_method",
+            METHOD,
+            &mut state.tui_notification_method,
+        ),
+        (
+            "notification_condition",
+            CONDITION,
+            &mut state.tui_notification_condition,
+        ),
+    ] {
+        let current = doc.get("tui").and_then(|tui| tui.get(key));
+        if current.and_then(Item::as_str) == Some(written) {
+            codex_config::restore_table_key(doc, "tui", key, original)?;
+        }
+    }
+    state.notify = OriginalToml::default();
+    state.tui_notifications = OriginalToml::default();
+    state.tui_notification_method = OriginalToml::default();
+    state.tui_notification_condition = OriginalToml::default();
     if captured
         && !state.tui_table_existed
         && doc
@@ -167,6 +204,58 @@ pub(crate) fn restore_config(
         doc.remove("tui");
     }
     Ok(true)
+}
+
+/// Give back the captured event list, or, when the user edited the list since,
+/// take only Codexify's own events out of it.
+fn restore_notifications(
+    doc: &mut toml_edit::DocumentMut,
+    original: &mut OriginalToml,
+) -> Result<()> {
+    let previous = match &original.value {
+        Some(raw) => Some(
+            format!("value ={raw}\n")
+                .parse::<toml_edit::DocumentMut>()?
+                .remove("value")
+                .context("captured notifications are empty")?,
+        ),
+        None => None,
+    };
+    let events = |item: &Item| -> Vec<String> {
+        item.as_array().map_or_else(
+            || vec![item.to_string().trim().to_owned()],
+            |array| {
+                array
+                    .iter()
+                    .map(|value| value.to_string().trim().to_owned())
+                    .collect()
+            },
+        )
+    };
+    let Some(current) = doc.get("tui").and_then(|tui| tui.get("notifications")) else {
+        return Ok(());
+    };
+    if events(current) == events(&merged_notifications(previous.as_ref())) {
+        return codex_config::restore_table_key(doc, "tui", "notifications", original);
+    }
+    let kept: Vec<&str> = previous
+        .as_ref()
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(TomlValue::as_str)
+        .collect();
+    if let Some(array) = doc["tui"]["notifications"].as_array_mut() {
+        array.retain(|value| {
+            value
+                .as_str()
+                .is_none_or(|event| !EVENTS.contains(&event) || kept.contains(&event))
+        });
+        if array.is_empty() && previous.is_none() {
+            return codex_config::restore_table_key(doc, "tui", "notifications", original);
+        }
+    }
+    Ok(())
 }
 
 pub fn status(paths: &Paths) -> Result<()> {
@@ -376,7 +465,7 @@ fn terminal_sequence_includes_notification(backend: &str) -> bool {
 fn sanitize(value: &str) -> String {
     value
         .chars()
-        .filter(|character| !matches!(character, '\x07' | '\x1b' | '\r' | '\n'))
+        .filter(|character| !character.is_control())
         .collect()
 }
 
@@ -437,7 +526,8 @@ pub fn native_command_spec(
     }
     (
         "notify-send".to_owned(),
-        vec![title.to_owned(), body.to_owned()],
+        // A message may start with a dash: a Markdown list does.
+        vec!["--".to_owned(), title.to_owned(), body.to_owned()],
     )
 }
 
@@ -655,6 +745,16 @@ mod tests {
     }
 
     #[test]
+    fn message_text_cannot_carry_terminal_controls() {
+        // FR-002 the body quotes the model: ESC and BEL are not the only ways
+        // out of a sequence, C1 controls (U+009C, U+009B) end or start one too.
+        assert_eq!(
+            terminal_sequence("wezterm", "Codex", "a\u{9c}\u{9b}31m\u{1b}[2J\tb\u{7f}é"),
+            Some("\x1b]9;Codex: a31m[2Jbé\x07".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
     fn backend_detection_is_deterministic() {
         assert_eq!(backend_for(Some("ghostty"), false), "ghostty");
         assert_eq!(backend_for(Some("iTerm.app"), false), "iterm2");
@@ -676,10 +776,10 @@ mod tests {
             )
         );
         assert_eq!(
-            native_command_spec("linux", false, "Codex", "Done"),
+            native_command_spec("linux", false, "Codex", "- Done"),
             (
                 "notify-send".to_owned(),
-                vec!["Codex".to_owned(), "Done".to_owned()]
+                vec!["--".to_owned(), "Codex".to_owned(), "- Done".to_owned()]
             )
         );
         let wsl = native_command_spec("linux", true, "Codex", "It's done");

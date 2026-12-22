@@ -33,6 +33,9 @@ pub struct ManagedState {
 pub struct OriginalToml {
     pub captured: bool,
     pub value: Option<String>,
+    /// Comments and blank lines above the key, which go away with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_prefix: Option<String>,
 }
 
 impl ManagedState {
