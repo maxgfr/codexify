@@ -741,8 +741,11 @@ fn a_restore_keeps_the_rules_that_protect_a_file_it_leaves() {
                 assert_eq!(world.read("skills/x/.env").as_deref(), Some("local"));
                 assert_eq!(world.read(name).as_deref(), Some(".env\nx/.env\n"));
                 assert_eq!(world.read("AGENTS.md").unwrap(), "# Agents");
-                // One that protects nothing follows the backup
-                assert!(world.read("skills/other/.gitignore").is_none());
+                // Nor is one that protects nothing today
+                assert_eq!(
+                    world.read("skills/other/.gitignore").as_deref(),
+                    Some("*.unused\n")
+                );
             }
             world.ok(PUSH);
             assert!(!world.ever_published().contains("skills/x/.env"));
@@ -990,6 +993,164 @@ fn a_backup_with_two_names_for_one_file_here_is_refused() {
             "{message}"
         );
         assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Changed"));
+    }
+}
+
+#[test]
+fn a_restore_leaves_every_file_that_holds_ignore_rules() {
+    // FR-006 it deleted the file that a checkout names in its configuration, and
+    // the next push published what that file excluded.
+    for backend in BACKENDS {
+        // Named by the checkout, by a file its configuration includes, and by the
+        // global configuration, which starts from the top of each repository
+        for named in ["excludes", "included", "global"] {
+            for there in [None, Some("*.log\n")] {
+                let world = World::new(backend);
+                world.put("AGENTS.md", "# Agents");
+                if let Some(there) = there {
+                    world.put("skills/x/ignore.local", there);
+                }
+                world.ok(PUSH);
+                let skill = world.codex.join("skills/x");
+                fs::create_dir_all(&skill).unwrap();
+                world.git(&skill, &["init", "--quiet"]);
+                world.put("skills/x/ignore.local", ".env\n");
+                world.put("skills/x/.env", "local");
+                match named {
+                    "excludes" => {
+                        world.git(&skill, &["config", "core.excludesFile", "ignore.local"]);
+                    }
+                    "included" => {
+                        world.git(&skill, &["config", "include.path", "../settings"]);
+                        world.put(
+                            "skills/x/settings",
+                            "[core]\n\texcludesFile = ignore.local\n",
+                        );
+                    }
+                    _ => world.git_config("[core]\n\texcludesFile = ignore.local\n"),
+                }
+                for _ in 0..2 {
+                    let said = world.ok(PULL);
+                    assert!(said.contains("  skills/x/ignore.local\n"), "{said}");
+                    assert_eq!(world.read("skills/x/ignore.local").unwrap(), ".env\n");
+                    assert_eq!(world.read("skills/x/.env").as_deref(), Some("local"));
+                }
+                world.ok(PUSH);
+                assert!(
+                    !world.published().contains("skills/x/.env"),
+                    "{backend:?} {named} {there:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_checkout_is_asked_with_its_own_settings() {
+    // FR-006 the case of a name was compared as in a new repository.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.gitignore", "*.key\n!PUBLIC.KEY\n");
+        world.put("skills/x/public.key", "local");
+        let skill = world.codex.join("skills/x");
+        world.git(&skill, &["init", "--quiet"]);
+        world.git(&skill, &["config", "core.ignoreCase", "false"]);
+        world.ok(PUSH);
+        assert_eq!(
+            world.published(),
+            ["AGENTS.md", "skills/x/.gitignore"]
+                .map(str::to_owned)
+                .into(),
+            "{backend:?}"
+        );
+        world.ok(PULL);
+        assert_eq!(world.read("skills/x/public.key").as_deref(), Some("local"));
+    }
+}
+
+#[test]
+fn a_linked_ignore_file_takes_nothing_back() {
+    // FR-006 git disregards a `.gitignore` that is a symbolic link.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.global_rules("*.global\n");
+        world.put("AGENTS.md", "# Agents");
+        let shared = world.home.join("shared");
+        write(&shared, "!.env\n!*.global\n*.linked\n");
+        let link = |name: &str| {
+            std::os::unix::fs::symlink(&shared, world.codex.join(name)).unwrap();
+        };
+        world.put("skills/x/.env", "local");
+        world.git(&world.codex.join("skills/x"), &["init", "--quiet"]);
+        world.put("skills/x/.git/info/exclude", ".env\n");
+        link("skills/x/.gitignore");
+        link(".gitignore");
+        world.put("skills/y/a.global", "local");
+        // Versions of git before 2.32 follow the link
+        world.put("skills/x/a.linked", "local");
+        world.ok(PUSH);
+        assert_eq!(
+            world.published(),
+            ["AGENTS.md".to_owned()].into(),
+            "{backend:?}"
+        );
+        // Nor does a restore write through it, or stop at it
+        world.publish_as_before("skills/x/.gitignore", "!.env\n");
+        world.ok(PULL);
+        assert!(world.codex.join("skills/x/.gitignore").is_symlink());
+        assert_eq!(world.read("skills/x/.env").as_deref(), Some("local"));
+    }
+}
+
+#[test]
+fn a_restore_without_git_stops_when_there_are_rules() {
+    // FR-006 with a `.gitignore` alone in the Codex home, a gist was restored.
+    let world = World::new(Backend::Gist);
+    world.publish_as_before("AGENTS.md", "# Agents");
+    world.publish_as_before("skills/x/.env", "from the backup");
+    let pull = || {
+        let mut command = world.command(PULL);
+        command.env("PATH", format!("{}:/nowhere", world.bin.display()));
+        let output = command.output().unwrap();
+        (output.status.success(), said(&output))
+    };
+    world.put(".gitignore", ".env\n");
+    let (success, message) = pull();
+    assert!(!success && message.contains("Install git"), "{message}");
+    assert!(world.read("AGENTS.md").is_none() && world.read("skills/x/.env").is_none());
+    fs::remove_file(world.codex.join(".gitignore")).unwrap();
+    // The rules of a checkout without a file to back up
+    world.git(&world.codex, &["init", "--quiet", "skills/x"]);
+    let (success, message) = pull();
+    assert!(!success && message.contains("Install git"), "{message}");
+    // A new machine has no rule yet, nor a Codex home
+    fs::remove_dir_all(&world.codex).unwrap();
+    let (success, message) = pull();
+    assert!(success, "{message}");
+    fs::remove_dir_all(&world.codex).unwrap();
+    world.ok(PULL);
+    assert!(world.read("skills/x/.env").is_some());
+}
+
+#[test]
+fn an_exposed_file_is_reported_when_its_skill_has_nothing_else() {
+    // FR-006 the rules of a checkout were read only next to a file to back up.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.env", "exposed");
+        world.ok(PUSH);
+        fs::remove_file(world.codex.join("skills/x/.env")).unwrap();
+        world.git(&world.codex.join("skills/x"), &["init", "--quiet"]);
+        world.put("skills/x/.git/info/exclude", ".env\n");
+        for said in [
+            world.ok(PUSH),
+            world.ok(&["backup", "status"]),
+            world.run(&["doctor"]).1,
+        ] {
+            assert!(said.contains("history"), "{backend:?} {said}");
+        }
     }
 }
 

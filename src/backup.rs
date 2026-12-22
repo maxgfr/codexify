@@ -1,7 +1,6 @@
 use crate::command;
 use crate::exclusions::{
-    Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, read_rules,
-    same_file, topmost,
+    Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, same_file, topmost,
 };
 use crate::fsutil::{TEMPORARY_PREFIX, atomic_write, backup_before_write, read_or_empty};
 use crate::git::Git;
@@ -388,7 +387,6 @@ fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<
 struct Source<'a> {
     paths: &'a Paths,
     files: BTreeSet<PathBuf>,
-    rules: Rules,
     exclusions: Exclusions,
     excluded: BTreeSet<PathBuf>,
 }
@@ -396,13 +394,11 @@ struct Source<'a> {
 impl<'a> Source<'a> {
     fn read(paths: &'a Paths) -> Result<Self> {
         let files: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
-        let rules = read_rules(&paths.codex, &files)?;
         let exclusions = Exclusions::new(paths, &files)?;
-        let excluded = exclusions.among(&files, &rules)?;
+        let excluded = exclusions.now(&files, &Rules::new())?;
         Ok(Self {
             paths,
             files,
-            rules,
             exclusions,
             excluded,
         })
@@ -446,8 +442,7 @@ impl<'a> Source<'a> {
             .filter_map(|name| safe_relative(&name).ok())
             .filter(|name| !name.iter().any(|part| part.eq_ignore_ascii_case(".git")))
             .partition(|name| self.files.contains(name));
-        let mut rules = read_rules(&self.paths.codex, &names)?;
-        rules.extend(self.rules.clone());
+        let mut rules = Rules::new();
         for directory in directories(&names) {
             if !self.paths.codex.join(&directory).is_dir()
                 && let Some(content) = remote_rules(&directory)?
@@ -455,7 +450,7 @@ impl<'a> Source<'a> {
                 rules.insert(directory, content);
             }
         }
-        let mut exposed = self.exclusions.among(&names, &rules)?;
+        let mut exposed = self.exclusions.now(&names, &rules)?;
         exposed.extend(here.intersection(&self.excluded).cloned());
         if !exposed.is_empty() {
             PushOutcome::update(self.paths, |outcome| {
@@ -850,7 +845,10 @@ fn push_repo(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
     // The rules of the Codex home are not backed up, but one of them may take
     // back a global one
     let home_rules = destination.join(RULE_FILE);
-    if let Some(rules) = source.rules.get(Path::new("")) {
+    let own_rules = source.paths.codex.join(RULE_FILE);
+    if !own_rules.is_symlink()
+        && let Some(rules) = read_rule_file(&own_rules)?
+    {
         fs::write(&home_rules, rules)?;
     }
     git.run(&["add", "--all"])?;
@@ -1255,16 +1253,20 @@ fn gh_api_input(gh: &Path, args: &[&str], body: &Value) -> Result<()> {
 struct RestorePlan {
     write: Vec<PathBuf>,
     delete: Vec<PathBuf>,
-    /// `.gitignore` files that stay as they are although the backup has another
-    /// one, or none: git would no longer exclude a file that is left in place.
-    kept_rules: Vec<PathBuf>,
+    /// Files with ignore rules that stay as they are although the backup has
+    /// other ones, or none.
+    kept_rules: BTreeSet<PathBuf>,
+    /// `.gitignore` files of the backup that would take back a rule from here
+    refused_rules: Vec<PathBuf>,
     /// What git excludes, before or after
     excluded: BTreeSet<String>,
 }
 
 /// Files that git excludes, by the rules here or by the restored ones, are not
-/// touched: no backup holds them. Everything is compared as the file system does
-/// it, as `File` in the backup and `file` here may be one file.
+/// touched: no backup holds them. Nor are the files those rules are in, whatever
+/// they protect today. So a restore can only add rules, and it adds none that
+/// takes an exclusion back. Everything is compared as the file system does it, as
+/// `File` in the backup and `file` here may be one file.
 fn plan_restore(
     paths: &Paths,
     snapshot: &Path,
@@ -1275,10 +1277,13 @@ fn plan_restore(
     if backup.is_empty() {
         bail!("backup has no allow-listed files; local data was not changed");
     }
-    let mut source = Source::read(paths)?;
-    // The rules may be half replaced
+    let source = Source::read(paths)?;
+    source.exclusions.require_git_for(&backup)?;
+    let rule_files = source.exclusions.rule_files(&source.files)?;
+    let mut excluded = source.excluded.clone();
+    // The rules may be half there
     if let Some(interrupted) = interrupted {
-        source.excluded.extend(
+        excluded.extend(
             source
                 .files
                 .iter()
@@ -1286,13 +1291,12 @@ fn plan_restore(
                 .cloned(),
         );
     }
-    let excluded = &source.excluded;
     let mut here = BTreeMap::new();
     for file in &backup {
         here.insert(file, local_spellings(&paths.codex, &source.files, file));
     }
 
-    // The `.gitignore` files that the restore would write or delete, by directory
+    // The new `.gitignore` files, by directory as it is spelled here
     let local_directories = directories(&source.files);
     let spelled_here = |directory: &Path| {
         if local_directories.contains(directory) {
@@ -1305,105 +1309,101 @@ fn plan_restore(
             .cloned()
             .unwrap_or_else(|| directory.to_path_buf())
     };
-    let mut rule_changes: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
-    for (directory, content) in read_rules(snapshot, &backup)? {
-        let content = decode_portable(&content, paths.home.to_string_lossy().as_bytes());
-        rule_changes.insert(spelled_here(&directory), Some(content));
-    }
-    if *mode == RestoreMode::Mirror {
-        for file in &source.files {
-            let directory = file.parent().unwrap_or(Path::new(""));
-            if source.exclusions.is_rule_file(file) && !rule_changes.contains_key(directory) {
-                rule_changes.insert(directory.to_path_buf(), None);
-            }
+    // Even one that is a link stays
+    let is_here = |file: &Path| paths.codex.join(file).symlink_metadata().is_ok();
+    let mut added = Rules::new();
+    let mut added_files = BTreeMap::new();
+    for file in &backup {
+        if source.exclusions.is_rule_file(file) && !is_here(file) {
+            let directory = spelled_here(file.parent().unwrap_or(Path::new("")));
+            let content = fs::read(snapshot.join(file))?;
+            let content = decode_portable(&content, paths.home.to_string_lossy().as_bytes());
+            added.insert(directory.clone(), content);
+            added_files.insert(directory, file.clone());
         }
     }
-    rule_changes.retain(|directory, content| source.rules.get(directory) != content.as_ref());
-
-    let mut kept = BTreeSet::new();
+    let mut refused_rules = Vec::new();
     let excluded_after = loop {
-        let mut rules = source.rules.clone();
-        for (directory, content) in &rule_changes {
-            if !kept.contains(directory) {
-                match content {
-                    Some(content) => rules.insert(directory.clone(), content.clone()),
-                    None => rules.remove(directory),
-                };
-            }
-        }
-        let after = source.exclusions.among(&source.files, &rules)?;
+        let after = if added.is_empty() {
+            source.excluded.clone()
+        } else {
+            source.exclusions.with(&source.files, &added)?
+        };
         let exposed: Vec<_> = excluded.difference(&after).collect();
-        // All the rules that apply to a file are above it. Once none of those
-        // change, it is excluded as before.
-        let more: Vec<_> = rule_changes
+        // All the rules that apply to a file are above it. Once none is added
+        // there, it is excluded as before.
+        let taking_back: Vec<_> = added
             .keys()
-            .filter(|directory| {
-                !kept.contains(*directory)
-                    && (exposed.iter().any(|file| file.starts_with(directory))
-                        || excluded.union(&after).any(|file| {
-                            source.exclusions.is_rule_file(file) && file.parent() == Some(directory)
-                        }))
-            })
+            .filter(|directory| exposed.iter().any(|file| file.starts_with(directory)))
             .cloned()
             .collect();
-        if more.is_empty() {
+        if taking_back.is_empty() {
             // Only after an interruption, when the backup changed since
-            if !exposed.is_empty() {
+            let lost: Vec<_> = exposed
+                .into_iter()
+                .filter(|file| !source.excluded.contains(*file))
+                .map(|file| file.to_string_lossy())
+                .collect();
+            if !lost.is_empty() {
                 bail!(
                     "a restore was interrupted, and git no longer ignores these files, so nothing \
                      was changed: {}. Add a rule for them to a .gitignore, or move them out of \
                      the Codex home, and run this again",
-                    exposed
-                        .iter()
-                        .map(|file| file.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    lost.join(", ")
                 );
             }
             break after;
         }
-        kept.extend(more);
+        for directory in taking_back {
+            added.remove(&directory);
+            refused_rules.extend(added_files.remove(&directory));
+        }
     };
     let untouched = |file: &PathBuf| {
-        excluded.contains(file)
-            || excluded_after.contains(file)
-            || source.exclusions.is_rule_file(file)
-                && file.parent().is_some_and(|parent| kept.contains(parent))
+        excluded.contains(file) || excluded_after.contains(file) || rule_files.contains(file)
     };
 
     let mut write: Vec<_> = backup
         .iter()
         .filter(|file| {
-            let parent = spelled_here(file.parent().unwrap_or(Path::new("")));
-            let kept_rule = source.exclusions.is_rule_file(file) && kept.contains(&parent);
-            !kept_rule && !here[file].iter().any(untouched)
+            let kept_rule = source.exclusions.is_rule_file(file) && is_here(file);
+            !kept_rule && !refused_rules.contains(file) && !here[file].iter().any(untouched)
         })
         .cloned()
         .collect();
     // Rules first, so that a restore cut short has the files they protect
     write.sort_by_key(|file| !source.exclusions.is_rule_file(file));
-    let mut delete: Vec<_> = Vec::new();
+    let restored: BTreeSet<_> = here.values().flatten().collect();
+    let mut delete = Vec::new();
+    let mut kept_rules = BTreeSet::new();
     if *mode == RestoreMode::Mirror {
-        let restored: BTreeSet<_> = here.values().flatten().collect();
-        delete.extend(
-            source
-                .files
-                .iter()
-                .filter(|file| !restored.contains(file) && !untouched(file))
-                .cloned(),
-        );
+        for file in source.files.iter().filter(|file| !restored.contains(file)) {
+            if !untouched(file) {
+                delete.push(file.clone());
+            } else if rule_files.contains(file) && !excluded.contains(file) {
+                kept_rules.insert(file.clone());
+            }
+        }
+    }
+    for file in &backup {
+        let is_rules = source.exclusions.is_rule_file(file) && is_here(file)
+            || here[file].iter().any(|local| rule_files.contains(local));
+        if is_rules && !here[file].iter().any(|local| excluded.contains(local)) {
+            let content = fs::read(snapshot.join(file))?;
+            let content = decode_portable(&content, paths.home.to_string_lossy().as_bytes());
+            if fs::read(paths.codex.join(file)).ok() != Some(content) {
+                kept_rules.insert(file.clone());
+            }
+        }
     }
     Ok(RestorePlan {
         write,
         delete,
+        kept_rules,
+        refused_rules,
         excluded: excluded
             .union(&excluded_after)
             .map(|file| file.to_string_lossy().into_owned())
-            .collect(),
-        kept_rules: kept
-            .iter()
-            .map(|directory| directory.join(RULE_FILE))
-            .filter(|file| !excluded.contains(file))
             .collect(),
     })
 }
@@ -1456,8 +1456,15 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         changes.push(format!("D {}", path.display()));
     }
     if !plan.kept_rules.is_empty() {
-        println!("Not restored, because files on this machine would no longer be ignored by git:");
+        println!("Left as they are, because they tell git what to ignore on this machine:");
         for path in &plan.kept_rules {
+            println!("  {}", path.display());
+        }
+        println!("To take one from the backup, or to be rid of it, delete it here first.");
+    }
+    if !plan.refused_rules.is_empty() {
+        println!("Not restored, because files on this machine would no longer be ignored by git:");
+        for path in &plan.refused_rules {
             println!("  {}", path.display());
         }
     }

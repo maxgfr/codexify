@@ -1824,7 +1824,7 @@ fn bounded_backups_never_prompt_on_the_codex_terminal() {
         "git",
         &format!(
             // Reading the ignore rules is local, and comes first
-            "case $1 in init|ls-files) exit 0;; esac\nprintf '%s %s' \"${{GIT_TERMINAL_PROMPT:-unset}}\" \"${{GIT_SSH_COMMAND:-unset}}\" > '{}'\nexit 1",
+            "case \"$1 $2\" in init*|ls-files*|'config --list') exit 0;; esac\nprintf '%s %s' \"${{GIT_TERMINAL_PROMPT:-unset}}\" \"${{GIT_SSH_COMMAND:-unset}}\" > '{}'\nexit 1",
             seen.display()
         ),
     );
