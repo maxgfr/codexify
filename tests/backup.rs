@@ -883,6 +883,51 @@ fn an_interrupted_restore_does_not_turn_on_what_the_user_turned_off() {
     world.ok(PUSH);
 }
 
+#[test]
+fn a_new_backup_starts_without_the_success_of_the_old_one() {
+    // FR-006 status and doctor took an empty remote for a good backup.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.ok(PUSH);
+        world.ok(&["backup", "auto", "on"]);
+        assert!(world.run(&["doctor"]).1.contains("last backup succeeded"));
+        let other = world.temp.path().join("other.git");
+        world.git(
+            world.temp.path(),
+            &["init", "--quiet", "--bare", text(&other)],
+        );
+        world.ok(&["backup", "init", "repo", text(&other)]);
+        let status = world.ok(&["backup", "status"]);
+        assert!(status.contains("last_push = never"), "{backend:?} {status}");
+        let doctor = world.run(&["doctor"]).1;
+        assert!(!doctor.contains("last backup succeeded"), "{doctor}");
+        assert!(doctor.contains("nothing was backed up yet"), "{doctor}");
+    }
+}
+
+#[test]
+fn an_executable_file_stays_one_whatever_git_is_told_about_modes() {
+    // FR-006 with `core.fileMode=false`, the cache dropped the bit in silence.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# Agents");
+    world.ok(PUSH);
+    let cache = world.state.join("backup-repo");
+    world.git(&cache, &["config", "core.fileMode", "false"]);
+    world.git_config("[core]\n\tfileMode = false\n");
+    world.put("hooks/run.sh", "#!/bin/sh\n");
+    let script = world.codex.join("hooks/run.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    world.ok(PUSH);
+    let listed = world.git(&world.remote(), &["ls-tree", "-r", "HEAD"]);
+    let modes: Vec<_> = listed.lines().map(|line| &line[..6]).collect();
+    assert_eq!(modes, ["100644", "100755"], "{listed}");
+    fs::remove_file(&script).unwrap();
+    world.ok(PULL);
+    let mode = fs::metadata(&script).unwrap().permissions().mode();
+    assert_ne!(mode & 0o100, 0);
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 

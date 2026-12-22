@@ -82,11 +82,16 @@ pub fn doctor(paths: &Paths) -> Result<i32> {
             &mut failures,
         );
         // Automation is silent; see `codexify backup status` for the reason.
-        check(
-            "last backup succeeded",
-            PushOutcome::load(paths).last_failure.is_none(),
-            &mut failures,
-        );
+        let outcome = PushOutcome::load(paths);
+        if outcome.last_push.is_none() && outcome.last_failure.is_none() {
+            println!("[info] nothing was backed up yet; run 'codexify backup push'");
+        } else {
+            check(
+                "last backup succeeded",
+                outcome.last_failure.is_none(),
+                &mut failures,
+            );
+        }
     }
     if state.restoring.is_some() {
         check(

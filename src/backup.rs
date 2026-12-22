@@ -238,10 +238,7 @@ pub fn init(paths: &Paths, backend: &str, target: &str, additive: bool) -> Resul
     if let Some(restoring) = ManagedState::load(paths)?.restoring {
         finish_restore(paths, &restoring)?;
     }
-    PushOutcome::update(paths, |outcome| {
-        outcome.left_out.clear();
-        outcome.exposed.clear();
-    });
+    PushOutcome::update(paths, |outcome| *outcome = PushOutcome::default());
     println!("Backup configured ({}).", backend_name(&config.backend));
     Ok(())
 }
@@ -891,7 +888,8 @@ fn push_repo(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
 /// The files that are not staged as the snapshot has them.
 fn unfaithful_in_index(git: &Git, snapshot: &Path) -> Result<Vec<String>> {
     let mut wrong = BTreeSet::new();
-    // By the file a name leads to: git may spell an accented one differently
+    // The mode and the object, by the file a name leads to: git may spell an
+    // accented one differently
     let mut staged = BTreeMap::new();
     for entry in git
         .bytes(&["ls-files", "--stage", "-z", "--", "codex"])?
@@ -901,14 +899,13 @@ fn unfaithful_in_index(git: &Git, snapshot: &Path) -> Result<Vec<String>> {
         // "MODE OBJECT STAGE\tcodex/NAME"
         let tab = entry.iter().position(|byte| *byte == b'\t');
         let (fields, name) = entry.split_at(tab.context("git ls-files gave an unknown entry")?);
-        let object =
-            String::from_utf8_lossy(fields.split(|byte| *byte == b' ').nth(1).unwrap_or(b""));
+        let fields = String::from_utf8_lossy(fields).into_owned();
         let name = path_from_git(&name[1..])?
             .strip_prefix("codex")?
             .to_path_buf();
         match fs::canonicalize(snapshot.join(&name)) {
             Ok(file) => {
-                staged.insert(file, object.into_owned());
+                staged.insert(file, fields);
             }
             Err(_) => {
                 wrong.insert(name.to_string_lossy().into_owned());
@@ -924,9 +921,14 @@ fn unfaithful_in_index(git: &Git, snapshot: &Path) -> Result<Vec<String>> {
         let objects = command::checked_output(command, &args)?;
         let mut objects = objects.lines();
         for file in files {
-            let expected = objects.next().context("git hash-object gave no name")?;
+            let object = objects.next().context("git hash-object gave no name")?;
+            let mode = if cfg!(unix) && command::is_executable(&snapshot.join(file)) {
+                "100755"
+            } else {
+                "100644"
+            };
             let found = staged.get(&fs::canonicalize(snapshot.join(file))?);
-            if found.map(String::as_str) != Some(expected) {
+            if found != Some(&format!("{mode} {object} 0")) {
                 wrong.insert(file.to_string_lossy().into_owned());
             }
         }

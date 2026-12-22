@@ -54,6 +54,8 @@ impl Git {
             ("core.hooksPath", "/dev/null"),
             ("core.autocrlf", "false"),
             ("core.safecrlf", "false"),
+            // Or the executable bit is not stored, nor given back
+            ("core.fileMode", if cfg!(unix) { "true" } else { "false" }),
             ("log.showRoot", "true"),
             ("log.showSignature", "false"),
         ];
