@@ -116,7 +116,7 @@ On macOS, Codexify wraps the child in `caffeinate`; on Linux it uses `systemd-in
 
 ## Global backup
 
-Backups use a strict allow-list: `AGENTS.md`, `config.toml`, `*.config.toml`, `hooks.json`, and files under `hooks/`, `rules/`, and `skills/`.
+Backups use a strict allow-list: `AGENTS.md`, `config.toml`, `*.config.toml`, `hooks.json`, and files under `hooks/`, `rules/`, and `skills/`. Left out of those folders: the skills Codex installs itself (`skills/.system`), `node_modules`, and the `.git` of a skill that is a checkout; a restore does not touch them either. Files hidden by a `.gitignore` are included, and executable scripts stay executable.
 
 They never include `auth.json`, sessions, history, logs, memories, goals, SQLite databases, caches, Browser/Computer Use data, plugin downloads, or any other unlisted file.
 
@@ -163,7 +163,7 @@ codexify backup auto off
 codexify backup off
 ```
 
-Backup failures never prevent Codex from launching. Concurrent push/pull operations are serialized on macOS and Linux; an overlapping operation fails promptly instead of altering the shared Git cache. A failed Git push can be retried without changing the snapshot.
+Backup failures never prevent Codex from launching. They are silent at that moment, so `codexify backup status` shows the last successful push and the last failure with its reason, and `codexify doctor` fails while the latest one failed. Git runs without your commit signing, hooks, or line-ending conversion, and an automatic push never prompts for credentials. Concurrent push/pull operations are serialized on macOS and Linux; an overlapping operation fails promptly instead of altering the shared Git cache. A failed Git push can be retried without changing the snapshot.
 
 ## Project sync with Conforme
 

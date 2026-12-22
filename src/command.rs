@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 
 pub fn find(name: &str) -> Option<std::path::PathBuf> {
     if name.contains(std::path::MAIN_SEPARATOR) {
@@ -45,44 +45,26 @@ pub fn run_status(program: &Path, args: &[OsString]) -> Result<ExitStatus> {
         .with_context(|| format!("failed to launch {}", program.display()))
 }
 
-pub fn run_checked(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<()> {
+pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut command = Command::new(program);
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    // Backup transports may be called from a JSON hook. Keep their progress
-    // output out of stdout, and do not echo potentially credential-bearing URLs.
-    let result = command
-        .output()
-        .with_context(|| format!("failed to launch {}", program.display()))?;
-    if !result.status.success() {
-        bail!(
-            "{} {} exited with {}",
-            program.display(),
-            args.first().copied().unwrap_or_default(),
-            exit_code(result.status)
-        );
-    }
-    Ok(())
+    checked_output(command, args)
 }
 
-pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+/// Run `command` and return its output. `args` name it in an error: only the
+/// first one, as the others may hold a credential-bearing URL. Backup transports
+/// may be called from a JSON hook, so their progress stays out of stdout.
+pub fn checked_output(mut command: Command, args: &[&str]) -> Result<String> {
+    let program = command.get_program().to_string_lossy().into_owned();
     let result = command
         .output()
-        .with_context(|| format!("failed to launch {}", program.display()))?;
+        .with_context(|| format!("failed to launch {program}"))?;
     if !result.status.success() {
         bail!(
-            "{} {} exited with {}",
-            program.display(),
+            "{program} {} exited with {}",
             args.first().copied().unwrap_or_default(),
             exit_code(result.status)
         );

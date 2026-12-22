@@ -1490,6 +1490,326 @@ fn ordinary_passthrough_never_starts_model_discovery() {
     assert!(!sandbox.codex.join("config.toml").exists());
 }
 
+/// A bare remote and a Git configuration of its own, so that no test depends on
+/// (or touches) the developer's.
+fn repo_backup(sandbox: &Sandbox, git_config: &str) -> (PathBuf, PathBuf) {
+    let remote = sandbox.temp.path().join("remote.git");
+    run_git(
+        sandbox.temp.path(),
+        &["init", "--bare", remote.to_str().unwrap()],
+    );
+    let config = sandbox.temp.path().join("gitconfig");
+    fs::write(&config, git_config).unwrap();
+    sandbox
+        .command()
+        .args(["backup", "init", "repo", remote.to_str().unwrap()])
+        .assert()
+        .success();
+    (remote, config)
+}
+
+const IDENTITY: &str = "[user]\n\tname = Test\n\temail = test@example.invalid\n";
+
+fn executable(path: &Path) -> bool {
+    fs::metadata(path).unwrap().permissions().mode() & 0o100 != 0
+}
+
+fn write_script(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn repository_backup_is_complete() {
+    // FR-006 what push reports as backed up must be there to restore.
+    let sandbox = Sandbox::new();
+    let (_, git_config) = repo_backup(&sandbox, &format!("{IDENTITY}[core]\n\tautocrlf = true\n"));
+    let skill = sandbox.codex.join("skills/demo");
+    write_script(&sandbox.codex.join("hooks/stop.sh"));
+    fs::create_dir_all(skill.join("dist")).unwrap();
+    fs::write(skill.join(".gitignore"), "dist/\n").unwrap();
+    fs::write(skill.join("dist/tool.js"), "built").unwrap();
+    fs::write(skill.join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+    fs::write(skill.join("crlf.txt"), "a\r\nb\n").unwrap();
+    // A skill installed with `git clone`
+    run_git(&skill, &["init", "--quiet"]);
+    run_git(&skill, &["add", ".gitignore"]);
+    run_git(
+        &skill,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "skill",
+        ],
+    );
+    // Codex installs and updates these itself
+    fs::create_dir_all(sandbox.codex.join("skills/.system/imagegen")).unwrap();
+    fs::write(sandbox.codex.join("skills/.system/imagegen/SKILL.md"), "v1").unwrap();
+    sandbox
+        .command()
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .args(["backup", "push"])
+        .assert()
+        .success();
+
+    fs::remove_dir_all(sandbox.codex.join("hooks")).unwrap();
+    fs::remove_dir_all(sandbox.codex.join("skills/demo")).unwrap();
+    fs::write(sandbox.codex.join("skills/.system/imagegen/SKILL.md"), "v2").unwrap();
+    sandbox
+        .command()
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .args(["backup", "pull", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(skill.join("dist/tool.js")).unwrap(),
+        "built"
+    );
+    assert_eq!(
+        fs::read_to_string(skill.join("crlf.txt")).unwrap(),
+        "a\r\nb\n"
+    );
+    assert!(executable(&sandbox.codex.join("hooks/stop.sh")));
+    assert!(!skill.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(sandbox.codex.join("skills/.system/imagegen/SKILL.md")).unwrap(),
+        "v2"
+    );
+}
+
+#[test]
+fn backup_commits_without_the_users_signing_key_hooks_or_identity() {
+    // FR-006 an unattended backup cannot answer a passphrase prompt.
+    let sandbox = Sandbox::new();
+    let hooks = sandbox.temp.path().join("git-hooks");
+    fs::create_dir(&hooks).unwrap();
+    fs::write(hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(hooks.join("pre-commit"), fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, git_config) = repo_backup(
+        &sandbox,
+        &format!(
+            "[user]\n\tuseConfigOnly = true\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /usr/bin/false\n[core]\n\thooksPath = {}\n",
+            hooks.display()
+        ),
+    );
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Agents\n").unwrap();
+    sandbox
+        .command()
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .args(["backup", "push"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn a_backup_killed_halfway_does_not_block_the_next_ones() {
+    // FR-006 the watchdog ends a bounded backup with SIGKILL, at any point.
+    let sandbox = Sandbox::new();
+    let (remote, git_config) = repo_backup(&sandbox, IDENTITY);
+    fs::write(sandbox.codex.join("AGENTS.md"), "# One\n").unwrap();
+    let push = |expected: bool| {
+        let assert = sandbox
+            .command()
+            .env("GIT_CONFIG_GLOBAL", &git_config)
+            .args(["backup", "push"])
+            .assert();
+        if expected {
+            assert.success();
+        } else {
+            assert.failure();
+        }
+    };
+    let cache = sandbox.state.join("backup-repo");
+    // During the clone, before the remote was recorded
+    fs::create_dir_all(cache.join(".git")).unwrap();
+    push(true);
+    // During `git add` and `git commit`
+    for lock in ["index.lock", "HEAD.lock"] {
+        fs::write(cache.join(".git").join(lock), "").unwrap();
+    }
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Two\n").unwrap();
+    push(true);
+    // Between the commit and the push, while another machine pushed
+    let other = sandbox.temp.path().join("other");
+    run_git(
+        sandbox.temp.path(),
+        &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+    );
+    for (work, text) in [(&cache, "# Unpushed\n"), (&other, "# Other\n")] {
+        fs::write(work.join("codex/AGENTS.md"), text).unwrap();
+        run_git(
+            work,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--all",
+                "-m",
+                "change",
+            ],
+        );
+    }
+    run_git(&other, &["push", "--quiet", "origin", "HEAD"]);
+    sandbox
+        .command()
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .args(["backup", "pull", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("push before restoring"));
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Three\n").unwrap();
+    push(true);
+    run_git(&other, &["pull", "--quiet"]);
+    assert_eq!(
+        fs::read_to_string(other.join("codex/AGENTS.md")).unwrap(),
+        "# Three\n"
+    );
+    assert_eq!(
+        fs::metadata(&cache).unwrap().permissions().mode() & 0o077,
+        0
+    );
+}
+
+#[test]
+fn bounded_backups_never_prompt_on_the_codex_terminal() {
+    // FR-006 git asks for credentials on /dev/tty, which belongs to Codex then.
+    let sandbox = Sandbox::new();
+    let seen = sandbox.temp.path().join("seen");
+    sandbox.script(
+        "git",
+        &format!(
+            "printf '%s %s' \"${{GIT_TERMINAL_PROMPT:-unset}}\" \"${{GIT_SSH_COMMAND:-unset}}\" > '{}'\nexit 1",
+            seen.display()
+        ),
+    );
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Agents\n").unwrap();
+    sandbox
+        .command()
+        .args([
+            "backup",
+            "init",
+            "repo",
+            "https://git.example.invalid/x.git",
+        ])
+        .assert()
+        .success();
+    for (arguments, expected) in [
+        (vec!["backup", "push"], "unset unset"),
+        (
+            vec!["backup", "push", "--quiet", "--timeout", "5"],
+            "0 ssh -o BatchMode=yes",
+        ),
+    ] {
+        sandbox
+            .command()
+            .env_remove("GIT_TERMINAL_PROMPT")
+            .env_remove("GIT_SSH_COMMAND")
+            .args(arguments)
+            .assert()
+            .failure();
+        assert_eq!(fs::read_to_string(&seen).unwrap(), expected);
+    }
+}
+
+#[test]
+fn silent_backup_failures_show_in_status_and_doctor() {
+    // FR-006 automation is quiet, so its last outcome has to be visible.
+    let sandbox = Sandbox::new();
+    let (remote, git_config) = repo_backup(&sandbox, IDENTITY);
+    for tool in ["codex", "conforme", "caffeinate", "systemd-inhibit"] {
+        sandbox.script(tool, "exit 0");
+    }
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Agents\n").unwrap();
+    let run = |arguments: &[&str]| {
+        sandbox
+            .command()
+            .env("GIT_CONFIG_GLOBAL", &git_config)
+            .args(arguments)
+            .assert()
+    };
+    run(&["backup", "status"]).stdout(predicates::str::contains("last_push = never"));
+    run(&["backup", "auto", "on"]).success();
+    run(&["backup", "push"]).success();
+    run(&["backup", "status"])
+        .stdout(predicates::str::contains("last_push = just now"))
+        .stdout(predicates::str::contains("last_failure").not());
+    run(&["doctor"]).success();
+
+    fs::write(
+        sandbox.codex.join("AGENTS.md"),
+        "token = \"ghp_abcdefghijklmnopqrstuvwxyz123456\"\n",
+    )
+    .unwrap();
+    run(&["backup", "push", "--quiet", "--timeout", "5"]).failure();
+    run(&["backup", "status"])
+        .stdout(predicates::str::contains("last_push = just now"))
+        .stdout(predicates::str::contains("last_failure = just now"))
+        .stdout(predicates::str::contains("potential secrets"));
+    run(&["doctor"])
+        .failure()
+        .stdout(predicates::str::contains("[fail] last backup succeeded"));
+
+    // A backup the watchdog killed could not write why
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Agents\n").unwrap();
+    let real_git = codexify::command::find("git").unwrap();
+    sandbox.script("git", "sleep 10");
+    run(&["backup", "push", "--quiet", "--timeout", "1"]).failure();
+    run(&["backup", "status"]).stdout(predicates::str::contains("timed out"));
+    sandbox.script("git", &format!("exec '{}' \"$@\"", real_git.display()));
+    run(&["backup", "push"]).success();
+    run(&["backup", "status"]).stdout(predicates::str::contains("last_failure").not());
+    assert!(remote.exists());
+}
+
+#[test]
+fn gist_backup_keeps_executable_files_executable() {
+    // FR-006 a gist has no file modes of its own.
+    let sandbox = Sandbox::new();
+    let store = sandbox.temp.path().join("gist.json");
+    fs::write(&store, r#"{"public":false,"files":{}}"#).unwrap();
+    let request = sandbox.temp.path().join("request.json");
+    sandbox.script(
+        "gh",
+        &format!(
+            "if [ \"$2\" = --method ]; then cat > '{}'; else cat '{}'; fi",
+            request.display(),
+            store.display()
+        ),
+    );
+    write_script(&sandbox.codex.join("hooks/stop.sh"));
+    fs::write(sandbox.codex.join("AGENTS.md"), "# Agents\n").unwrap();
+    for arguments in [
+        &["backup", "init", "gist", "abc"][..],
+        &["backup", "push"][..],
+    ] {
+        sandbox.command().args(arguments).assert().success();
+    }
+    let mut pushed: Value = serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
+    pushed["public"] = false.into();
+    fs::write(&store, serde_json::to_vec(&pushed).unwrap()).unwrap();
+    fs::remove_dir_all(sandbox.codex.join("hooks")).unwrap();
+    sandbox
+        .command()
+        .args(["backup", "pull", "--yes"])
+        .assert()
+        .success();
+    assert!(executable(&sandbox.codex.join("hooks/stop.sh")));
+    assert!(!executable(&sandbox.codex.join("AGENTS.md")));
+}
+
 #[test]
 fn notify_off_keeps_what_the_user_changed_since() {
     // FR-002 only values Codexify wrote are Codexify's to take back.

@@ -13,11 +13,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const BACKUP_HOOK_STATUS: &str = "Codexify config backup";
 const BACKUP_HOOK_ARGS: &[&str] = &["backup", "push", "--quiet", "--timeout", "5"];
+const GIST_EXECUTABLES: &str = "codexify-executables.json";
 const HOME_TOKEN: &[u8] = b"$CODEXIFY_HOME$";
 const ESCAPE_TOKEN: &[u8] = b"$CODEXIFY_ESCAPE$";
 
@@ -45,6 +46,64 @@ pub struct BackupConfig {
 
 fn default_mode() -> RestoreMode {
     RestoreMode::Mirror
+}
+
+/// How the last push went. Automation is silent, so this is where it speaks.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PushOutcome {
+    #[serde(default)]
+    pub last_push: Option<u64>,
+    #[serde(default)]
+    pub last_failure: Option<PushFailure>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PushFailure {
+    pub at: u64,
+    pub reason: String,
+}
+
+impl PushOutcome {
+    pub fn load(paths: &Paths) -> Self {
+        fs::read(paths.backup_outcome())
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Best effort: failing to note an outcome must not change it.
+    fn record(paths: &Paths, failure: Option<String>) {
+        let mut outcome = Self::load(paths);
+        match failure {
+            None => {
+                outcome.last_push = Some(now());
+                outcome.last_failure = None;
+            }
+            Some(reason) => outcome.last_failure = Some(PushFailure { at: now(), reason }),
+        }
+        let _ = tempfile::NamedTempFile::new_in(&paths.state)
+            .ok()
+            .and_then(|mut temp| {
+                serde_json::to_writer(&mut temp, &outcome).ok()?;
+                temp.persist(paths.backup_outcome()).ok()
+            });
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn ago(at: u64) -> String {
+    let (count, unit) = match now().saturating_sub(at) {
+        0..60 => return "just now".to_owned(),
+        seconds @ 60..3600 => (seconds / 60, "minute"),
+        seconds @ 3600..86400 => (seconds / 3600, "hour"),
+        seconds => (seconds / 86400, "day"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
 }
 
 struct BackupLock {
@@ -136,6 +195,14 @@ pub fn status(paths: &Paths) -> Result<()> {
             println!("backend = {:?}", config.backend);
             println!("target = {}", target_label(&config.target));
             println!("mode = {:?}", config.mode);
+            let outcome = PushOutcome::load(paths);
+            println!(
+                "last_push = {}",
+                outcome.last_push.map_or_else(|| "never".to_owned(), ago)
+            );
+            if let Some(failure) = outcome.last_failure {
+                println!("last_failure = {} ({})", ago(failure.at), failure.reason);
+            }
         }
         Err(_) => println!("not configured"),
     }
@@ -204,10 +271,20 @@ pub fn off(paths: &Paths) -> Result<()> {
 
 pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<()> {
     if let Some(seconds) = timeout_seconds {
-        arm_timeout(seconds)?;
+        arm_timeout(paths, seconds)?;
     }
     let config = BackupConfig::load(paths)?;
     let _lock = backup_lock(paths)?;
+    let result = push_snapshot(paths, &config, timeout_seconds.is_some());
+    PushOutcome::record(paths, result.as_ref().err().map(ToString::to_string));
+    result?;
+    if !quiet {
+        println!("Backup pushed.");
+    }
+    Ok(())
+}
+
+fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
     collect_snapshot(paths, &snapshot)?;
@@ -227,13 +304,9 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
         bail!("backup blocked because potential secrets were detected");
     }
     match config.backend {
-        Backend::Repo => push_repo(paths, &config, &snapshot)?,
-        Backend::Gist => push_gist(&config, &snapshot)?,
+        Backend::Repo => push_repo(paths, config, &snapshot, bounded),
+        Backend::Gist => push_gist(config, &snapshot),
     }
-    if !quiet {
-        println!("Backup pushed.");
-    }
-    Ok(())
 }
 
 pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
@@ -269,8 +342,24 @@ pub fn collect_snapshot(paths: &Paths, target: &Path) -> Result<()> {
         } else {
             bytes = encode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
         }
-        fs::write(destination, bytes)?;
+        fs::write(&destination, bytes)?;
+        if command::is_executable(&source) {
+            make_executable(&destination)?;
+        }
     }
+    Ok(())
+}
+
+/// Let everyone who may read the file run it, as `chmod +x` does.
+fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -279,10 +368,8 @@ fn portable_config(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| anyhow::anyhow!("invalid config.toml; backup aborted"))?;
-    if doc.get("notify").is_some_and(notify::is_owned_callback) {
-        let mut state = ManagedState::load(paths)?;
-        notify::restore_config(&mut doc, &mut state)?;
-    }
+    let mut state = ManagedState::load(paths)?;
+    notify::restore_config(&mut doc, &mut state)?;
     Ok(encode_portable(
         doc.to_string().as_bytes(),
         paths.home.to_string_lossy().as_bytes(),
@@ -326,7 +413,19 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
         if !base.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        for entry in WalkDir::new(&base).follow_links(false) {
+        let entries = WalkDir::new(&base)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                // A checkout's own history (stored as an empty submodule by the
+                // backup repository), installed dependencies, and the skills
+                // Codex ships and updates itself.
+                let name = entry.file_name();
+                name != ".git"
+                    && name != "node_modules"
+                    && entry.path() != root.join("skills/.system")
+            });
+        for entry in entries {
             let entry = entry?;
             if entry.file_type().is_file() {
                 result.insert(entry.path().strip_prefix(root)?.to_path_buf());
@@ -346,10 +445,20 @@ pub struct SecretFinding {
 pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
     let patterns = [
         (Regex::new(r"sk-[A-Za-z0-9_-]{20,}")?, "OpenAI API key"),
-        (Regex::new(r"gh[pousr]_[A-Za-z0-9]{20,}")?, "GitHub token"),
+        (
+            Regex::new(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")?,
+            "GitHub token",
+        ),
+        (Regex::new(r"glpat-[A-Za-z0-9_-]{20,}")?, "GitLab token"),
+        (
+            Regex::new(r"xox[abeoprs]-[A-Za-z0-9-]{10,}")?,
+            "Slack token",
+        ),
+        (Regex::new(r"AIza[A-Za-z0-9_-]{35}")?, "Google API key"),
+        (Regex::new(r"npm_[A-Za-z0-9]{36}")?, "npm token"),
         (Regex::new(r"AKIA[0-9A-Z]{16}")?, "AWS access key"),
         (
-            Regex::new(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")?,
+            Regex::new(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----")?,
             "private key",
         ),
         (
@@ -357,6 +466,20 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
                 r#"(?i)(api[_-]?key|token|secret|password)['"]?\s*[=:]\s*['"]?[A-Za-z0-9_./+=-]{16,}"#,
             )?,
             "credential assignment",
+        ),
+        // Headers and arguments of MCP servers. The digit tells a value from
+        // prose such as "Bearer authentication-required" and from placeholders.
+        (
+            Regex::new(
+                r"(?i)\bbearer\s+[A-Za-z_./+=-]*[0-9][A-Za-z0-9_./+=-]{15,}|\bbearer\s+[A-Za-z0-9_./+=-]{15,}[0-9]",
+            )?,
+            "bearer token",
+        ),
+        (
+            Regex::new(
+                r#"(?i)["']--?[a-z-]*(?:api-?key|token|secret|password)["']\s*,\s*["'][A-Za-z0-9_./+=-]*[0-9][A-Za-z0-9_./+=-]*["']"#,
+            )?,
+            "credential argument",
         ),
     ];
     let mut findings = Vec::new();
@@ -382,36 +505,116 @@ pub fn scan_secrets(root: &Path) -> Result<Vec<SecretFinding>> {
     Ok(findings)
 }
 
-fn push_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
-    let work = prepare_repo(paths, &config.target, true)?;
-    let destination = work.join("codex");
+/// Git for the backup cache. The snapshot is stored byte for byte, and no
+/// setting of the user's own repositories may get in the way: an unattended
+/// push cannot answer a passphrase prompt, and their hooks are not about it.
+struct Git {
+    program: PathBuf,
+    work: PathBuf,
+    bounded: bool,
+}
+
+impl Git {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.program);
+        // After whatever the environment already configures this way
+        let first: usize = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0);
+        let settings = [
+            ("commit.gpgSign", "false"),
+            ("push.gpgSign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("core.autocrlf", "false"),
+            ("core.safecrlf", "false"),
+        ];
+        command.env("GIT_CONFIG_COUNT", (first + settings.len()).to_string());
+        for (index, (key, value)) in (first..).zip(settings) {
+            command
+                .env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+        for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
+            command.env_remove(variable);
+        }
+        command.args(args);
+        if self.work.is_dir() {
+            command.current_dir(&self.work);
+        }
+        if self.bounded {
+            // Git and ssh prompt on /dev/tty, which belongs to Codex by then.
+            command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+        }
+        command
+    }
+
+    fn succeeds(&self, args: &[&str]) -> Result<bool> {
+        Ok(self.command(args).output()?.status.success())
+    }
+
+    fn output(&self, args: &[&str]) -> Result<String> {
+        command::checked_output(self.command(args), args)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<()> {
+        self.output(args).map(drop)
+    }
+
+    /// For the commands that reach the remote.
+    fn transfer(&self, args: &[&str]) -> Result<()> {
+        let mut command = self.command(args);
+        if self.bounded && std::env::var_os("GIT_SSH").is_none() {
+            let ssh = std::env::var("GIT_SSH_COMMAND")
+                .or_else(|_| self.output(&["config", "core.sshCommand"]))
+                .unwrap_or_else(|_| "ssh".to_owned());
+            command.env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
+        }
+        command::checked_output(command, args).map(drop)
+    }
+
+    fn commit(&self, message: &str) -> Result<()> {
+        let args = ["commit", "--quiet", "-m", message];
+        let mut command = self.command(&args);
+        for (role, name, email) in [
+            ("GIT_AUTHOR_IDENT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"),
+            (
+                "GIT_COMMITTER_IDENT",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+            ),
+        ] {
+            if !self.succeeds(&["var", role])? {
+                command
+                    .env(name, "Codexify")
+                    .env(email, "codexify@localhost");
+            }
+        }
+        command::checked_output(command, &args).map(drop)
+    }
+}
+
+fn push_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path, bounded: bool) -> Result<()> {
+    let git = prepare_repo(paths, &config.target, true, bounded)?;
+    let destination = git.work.join("codex");
     if destination.exists() {
         fs::remove_dir_all(&destination)?;
     }
     copy_tree(snapshot, &destination)?;
-    let git = command::find("git").context("git was not found in PATH")?;
-    command::run_checked(&git, &["add", "--all", "codex"], Some(&work))?;
-    let changes = Command::new(&git)
-        .args(["diff", "--cached", "--quiet"])
-        .current_dir(&work)
-        .status()?;
-    match changes.code() {
-        Some(0) => {}
-        Some(1) => command::run_checked(
-            &git,
-            &["commit", "-m", "chore: update Codex backup"],
-            Some(&work),
-        )?,
-        _ => bail!("git diff failed"),
+    // A skill's .gitignore, or the user's global one, would leave files out of
+    // a backup that says it succeeded, and the next mirror pull deletes them.
+    git.run(&["add", "--all", "--force", "codex"])?;
+    if !git.succeeds(&["diff", "--cached", "--quiet"])? {
+        git.commit("chore: update Codex backup")?;
     }
     // A previous bounded or failed push may already have committed the snapshot.
     // Always retry publishing the committed HEAD, even when the index is clean.
-    command::run_checked(&git, &["push", "origin", "HEAD"], Some(&work))
+    git.transfer(&["push", "origin", "HEAD"])
 }
 
 fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
-    let work = prepare_repo(paths, &config.target, false)?;
-    let source = work.join("codex");
+    let git = prepare_repo(paths, &config.target, false, false)?;
+    let source = git.work.join("codex");
     if !source
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
@@ -421,55 +624,99 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
     copy_tree(&source, snapshot)
 }
 
-fn prepare_repo(paths: &Paths, target: &str, for_push: bool) -> Result<PathBuf> {
-    let work = paths.state.join("backup-repo");
-    let git = command::find("git").context("git was not found in PATH")?;
-    if work.join(".git").is_dir() {
-        let remote = command::output(&git, &["remote", "get-url", "origin"], Some(&work))?;
-        if remote == target {
-            command::run_checked(&git, &["fetch", "--prune", "origin"], Some(&work))?;
-            let branch = command::output(&git, &["symbolic-ref", "--short", "HEAD"], Some(&work))?;
+/// Bring the cache to the state of the remote, whatever an earlier run left in
+/// it: the watchdog may have killed that one at any point.
+fn prepare_repo(paths: &Paths, target: &str, for_push: bool, bounded: bool) -> Result<Git> {
+    let git = Git {
+        program: command::find("git").context("git was not found in PATH")?,
+        work: paths.state.join("backup-repo"),
+        bounded,
+    };
+    if git.work.join(".git").is_dir() {
+        remove_stale_locks(&git.work.join(".git"));
+        if git
+            .output(&["remote", "get-url", "origin"])
+            .is_ok_and(|remote| remote == target)
+        {
+            keep_bytes_and_privacy(&git.work)?;
+            git.transfer(&["fetch", "--prune", "origin"])?;
+            let branch = git.output(&["symbolic-ref", "--short", "HEAD"])?;
             let remote_ref = format!("refs/remotes/origin/{branch}");
-            let remote_exists = Command::new(&git)
-                .args(["show-ref", "--verify", "--quiet", &remote_ref])
-                .current_dir(&work)
-                .status()?
-                .success();
-            if remote_exists {
-                command::run_checked(&git, &["merge", "--ff-only", &remote_ref], Some(&work))?;
-                if !for_push {
-                    let local = command::output(&git, &["rev-parse", "HEAD"], Some(&work))?;
-                    let remote = command::output(&git, &["rev-parse", &remote_ref], Some(&work))?;
-                    if local != remote {
-                        bail!("local backup cache has unpushed commits; push before restoring");
-                    }
+            let has_commits = git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+            if git.succeeds(&["show-ref", "--verify", "--quiet", &remote_ref])? {
+                // The next push takes a new snapshot, so a commit that never got
+                // out is worth nothing to it. A restore must not guess.
+                if !for_push
+                    && has_commits
+                    && !git.succeeds(&["merge-base", "--is-ancestor", "HEAD", &remote_ref])?
+                {
+                    bail!("local backup cache has unpushed commits; push before restoring");
                 }
-            } else {
-                let remote_refs = command::output(
-                    &git,
-                    &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
-                    Some(&work),
-                )?;
-                if !for_push || !remote_refs.is_empty() {
-                    bail!("remote backup branch is missing; cannot safely synchronize the cache");
-                }
+                git.run(&["reset", "--hard", "--quiet", &remote_ref])?;
+                git.run(&["clean", "-ffdxq"])?;
+                return Ok(git);
             }
-            return Ok(work);
+            let remote_refs =
+                git.output(&["for-each-ref", "--format=%(refname)", "refs/remotes/origin"])?;
+            if for_push && remote_refs.is_empty() {
+                return Ok(git);
+            }
+            if has_commits || remote_refs.is_empty() {
+                bail!("remote backup branch is missing; cannot safely synchronize the cache");
+            }
+            // Killed during the clone, before HEAD followed the remote's branch
         }
-        fs::remove_dir_all(&work)?;
+        fs::remove_dir_all(&git.work)?;
     }
-    if let Some(parent) = work.parent() {
-        fs::create_dir_all(parent)?;
+    fs::create_dir_all(&paths.state)?;
+    let work = git.work.to_string_lossy().into_owned();
+    git.transfer(&["clone", "--no-checkout", "--", target, &work])?;
+    keep_bytes_and_privacy(&git.work)?;
+    if git.succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"])? {
+        git.run(&["reset", "--hard", "--quiet"])?;
     }
-    let work_string = work.to_string_lossy().into_owned();
-    command::run_checked(&git, &["clone", "--", target, &work_string], None)?;
-    Ok(work)
+    Ok(git)
+}
+
+/// The cache is read by nobody but Codexify, and a `.gitattributes` in a skill
+/// must not convert line endings or call a filter: this file outranks it.
+fn keep_bytes_and_privacy(work: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(work, fs::Permissions::from_mode(0o700))?;
+    }
+    let info = work.join(".git/info");
+    fs::create_dir_all(&info)?;
+    fs::write(
+        info.join("attributes"),
+        "* -text -eol -filter -ident -working-tree-encoding\n",
+    )?;
+    Ok(())
+}
+
+/// The backup lock is held, so no Git process of ours is alive to own these.
+fn remove_stale_locks(git_directory: &Path) {
+    if cfg!(not(unix)) {
+        return;
+    }
+    for entry in WalkDir::new(git_directory)
+        .into_iter()
+        .filter_entry(|entry| entry.file_name() != "objects")
+        .flatten()
+    {
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "lock")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn push_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
     let gh = command::find("gh").context("gh was not found in PATH")?;
     let mut files = Map::new();
     let mut manifest = BTreeMap::new();
+    let mut executables = Vec::new();
     for entry in WalkDir::new(snapshot) {
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -481,6 +728,9 @@ fn push_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
             .to_string_lossy()
             .replace('\\', "/");
         let flat = flatten_name(&relative);
+        if command::is_executable(entry.path()) {
+            executables.push(relative.clone());
+        }
         manifest.insert(flat.clone(), relative);
         files.insert(
             flat,
@@ -495,6 +745,16 @@ fn push_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
     let existing: Value = serde_json::from_str(&existing)?;
     if existing.get("public").and_then(Value::as_bool) != Some(false) {
         bail!("backup requires a secret gist");
+    }
+    // A gist has no file modes. Kept out of the manifest, which older versions
+    // read as a list of files.
+    if !executables.is_empty() {
+        files.insert(
+            GIST_EXECUTABLES.to_owned(),
+            json!({"content": serde_json::to_string_pretty(&executables)?}),
+        );
+    } else if existing["files"].get(GIST_EXECUTABLES).is_some() {
+        files.insert(GIST_EXECUTABLES.to_owned(), Value::Null);
     }
     if let Some(manifest_file) = existing.pointer("/files/codexify-manifest.json") {
         let old_manifest: BTreeMap<String, String> =
@@ -527,6 +787,10 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
         .context("gist does not contain codexify-manifest.json")?;
     let manifest: BTreeMap<String, String> =
         serde_json::from_str(&gist_file_content(manifest_file)?)?;
+    let executables: BTreeSet<String> = match files.get(GIST_EXECUTABLES) {
+        Some(file) => serde_json::from_str(&gist_file_content(file)?)?,
+        None => BTreeSet::new(),
+    };
     for (flat, relative) in manifest {
         let safe = safe_relative(&relative)?;
         let file = files
@@ -537,7 +801,10 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(target, content)?;
+        fs::write(&target, content)?;
+        if executables.contains(&relative) {
+            make_executable(&target)?;
+        }
     }
     Ok(())
 }
@@ -631,7 +898,7 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
             bail!("backup contains invalid hooks.json");
         }
         let current = fs::read(paths.codex.join(path)).ok();
-        if current.as_deref() != Some(&portable) {
+        if current.as_deref() != Some(&portable) || lacks_executable_bit(paths, snapshot, path) {
             changes.push(format!(
                 "{} {}",
                 if current.is_some() { "M" } else { "A" },
@@ -663,9 +930,13 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         remove_backup_hook(paths)?;
     }
     for path in &remote {
+        let target = paths.codex.join(path);
         let bytes = fs::read(snapshot.join(path))?;
         let restored = decode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
-        atomic_write(&paths.codex.join(path), &restored, &paths.state)?;
+        atomic_write(&target, &restored, &paths.state)?;
+        if lacks_executable_bit(paths, snapshot, path) {
+            make_executable(&target)?;
+        }
     }
     if mode == RestoreMode::Mirror {
         for path in local.difference(&remote) {
@@ -682,6 +953,11 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         install_backup_hook(paths, &executable)?;
     }
     Ok(())
+}
+
+/// Never the other way around: backups from older versions lost the bit.
+fn lacks_executable_bit(paths: &Paths, snapshot: &Path, path: &Path) -> bool {
+    command::is_executable(&snapshot.join(path)) && !command::is_executable(&paths.codex.join(path))
 }
 
 fn confirm() -> Result<bool> {
@@ -793,7 +1069,7 @@ fn hex_decode(input: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-fn arm_timeout(seconds: u64) -> Result<()> {
+fn arm_timeout(paths: &Paths, seconds: u64) -> Result<()> {
     if seconds == 0 {
         bail!("backup timeout must be at least one second");
     }
@@ -806,18 +1082,24 @@ fn arm_timeout(seconds: u64) -> Result<()> {
             return Err(std::io::Error::last_os_error())
                 .context("failed to isolate backup process");
         }
+        let paths = paths.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(seconds));
+            let reason = format!("timed out after {seconds} seconds");
+            PushOutcome::record(&paths, Some(reason));
             unsafe {
                 libc::kill(0, libc::SIGKILL);
             }
         });
     }
     #[cfg(not(unix))]
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(seconds));
-        std::process::exit(124);
-    });
+    {
+        let _ = paths;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(seconds));
+            std::process::exit(124);
+        });
+    }
     Ok(())
 }
 
@@ -991,6 +1273,30 @@ mod tests {
                 && finding.line == 2
                 && finding.kind == "credential assignment"
         }));
+    }
+
+    #[test]
+    fn secret_scan_knows_the_shapes_codex_configuration_uses() {
+        // FR-006 MCP servers take credentials as headers and as arguments.
+        for line in [
+            r#"http_headers = { Authorization = "Bearer abcdefghij0123456789" }"#,
+            r#"args = ["-y", "server", "--api-key", "abcdefghij0123456789"]"#,
+            "see github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz",
+            "glpat-abcdefghij0123456789",
+            "xoxb-1234567890-abcdefghijkl",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            fs::write(temp.path().join("config.toml"), line).unwrap();
+            assert_eq!(scan_secrets(temp.path()).unwrap().len(), 1, "{line}");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("config.toml"),
+            "bearer_token_env_var = \"GITHUB_TOKEN_FOR_CODEX\"\nUse the \"token\", \"password\" fields. Bearer tokens expire.\n",
+        )
+        .unwrap();
+        assert!(scan_secrets(temp.path()).unwrap().is_empty());
     }
 
     #[cfg(unix)]

@@ -36,6 +36,10 @@ impl Paths {
         self.state.join("state.json")
     }
 
+    pub fn backup_outcome(&self) -> PathBuf {
+        self.state.join("backup-status.json")
+    }
+
     pub fn backup_config(&self) -> PathBuf {
         self.state.join("backup.toml")
     }

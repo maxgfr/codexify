@@ -27,6 +27,7 @@
 11. Backup automation is best-effort and bounded; it may never block Codex startup.
 12. `purge` detaches integrations before deleting `~/.codexify`.
 13. No required runtime script may live only on a developer machine. Callbacks are internal binary subcommands.
+14. The backup cache is only ever driven through `Git` in `src/backup.rs`: bytes stored as they are, none of the user's signing, hooks, or ignore rules, no prompt when bounded. A run may be killed at any point, so the next one must recover by itself.
 
 ## Changing behavior
 

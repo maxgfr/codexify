@@ -1,4 +1,4 @@
-use crate::backup::BackupConfig;
+use crate::backup::{BackupConfig, PushOutcome};
 use crate::caffeine;
 use crate::codex_config;
 use crate::command;
@@ -79,6 +79,12 @@ pub fn doctor(paths: &Paths) -> Result<i32> {
         check(
             "backup is configured",
             BackupConfig::load(paths).is_ok(),
+            &mut failures,
+        );
+        // Automation is silent; see `codexify backup status` for the reason.
+        check(
+            "last backup succeeded",
+            PushOutcome::load(paths).last_failure.is_none(),
             &mut failures,
         );
     }
