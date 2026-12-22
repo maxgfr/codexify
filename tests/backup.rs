@@ -6,8 +6,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Backend {
@@ -768,4 +770,115 @@ fn a_restore_does_not_delete_what_the_restored_rules_exclude() {
         world.read("skills/x/.env").as_deref(),
         Some("from the backup")
     );
+}
+
+/// Start a push or a restore, and kill it with all it started as soon as `when`
+/// says so, as the watchdog does.
+fn kill(world: &World, args: &[&str], when: impl Fn() -> bool) {
+    let mut child = world
+        .command(args)
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !when() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never happened");
+        if child.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let group = format!("-{}", child.id());
+    let _ = Command::new("kill").args(["-KILL", "--", &group]).output();
+    child.wait().unwrap();
+}
+
+#[test]
+fn an_interrupted_restore_is_finished_by_the_next_one() {
+    // FR-006 the notifications were off for good.
+    let world = World::new(Backend::Repo);
+    world.put("config.toml", "model = \"backup\"\n");
+    world.put("skills/x/SKILL.md", "skill");
+    let files: Vec<_> = (0..80).map(|n| format!("skills/many/{n:02}")).collect();
+    for name in &files {
+        world.put(name, "backup");
+    }
+    world.ok(PUSH);
+    let config = || world.read("config.toml").unwrap();
+    // Killed after the first file, in the middle, and at the end
+    for point in ["skills/many/00", "skills/many/40", "skills/x/SKILL.md"] {
+        for name in &files {
+            world.put(name, "local");
+        }
+        world.put("skills/x/SKILL.md", "local");
+        world.put("skills/x/.env", "protected");
+        world.put("skills/x/.gitignore", ".env\n");
+        world.put("skills/new", "not in the backup");
+        world.ok(&["notify", "on"]);
+        world.ok(&["backup", "hooks", "on"]);
+        assert!(config().contains("notify"));
+        kill(&world, PULL, || {
+            world.read(point).as_deref() != Some("local")
+        });
+        let killed = world.read("skills/new").is_some();
+        if killed {
+            // Half of one configuration and half of another is no backup
+            let before = world.git(&world.remote(), &["rev-parse", "HEAD"]);
+            let message = world.fails(PUSH);
+            assert!(message.contains("interrupted"), "{message}");
+            assert_eq!(world.git(&world.remote(), &["rev-parse", "HEAD"]), before);
+            assert!(world.ok(&["backup", "status"]).contains("interrupted"));
+            assert!(world.run(&["doctor"]).1.contains("[fail] last restore"));
+        } else {
+            assert_ne!(point, "skills/many/00", "the restore was not interrupted");
+        }
+        world.put("skills/many/.codexify-tmp-left", "half");
+        world.ok(PULL);
+        for name in &files {
+            assert_eq!(world.read(name).as_deref(), Some("backup"), "{name}");
+        }
+        assert!(world.read("skills/new").is_none());
+        assert_eq!(world.read("skills/x/.env").as_deref(), Some("protected"));
+        assert!(config().contains("model = \"backup\""));
+        assert!(config().contains("notify"), "{point}: {}", config());
+        let status = world.ok(&["notify", "status"]);
+        assert!(status.starts_with("on\n"), "{status}");
+        assert!(world.read("hooks.json").unwrap().contains("backup push"));
+        let pushed = world.ok(PUSH);
+        assert!(!pushed.contains("interrupted"), "{pushed}");
+        let published = world.published();
+        assert!(!published.iter().any(|name| name.contains("codexify-tmp")));
+        assert!(!published.contains("skills/x/.env"));
+    }
+}
+
+#[test]
+fn an_interrupted_restore_does_not_turn_on_what_the_user_turned_off() {
+    // FR-006 what is remembered is the user's choice, and it can change.
+    let world = World::new(Backend::Repo);
+    world.put("config.toml", "model = \"backup\"\n");
+    world.put("skills/z/file", "backup");
+    world.ok(PUSH);
+    world.put("skills/z/file", "local");
+    world.ok(&["notify", "on"]);
+    let folder = world.codex.join("skills/z");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    world.fails(PULL);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    world.ok(&["notify", "off"]);
+    world.ok(PULL);
+    assert_eq!(world.read("skills/z/file").as_deref(), Some("backup"));
+    assert!(!world.read("config.toml").unwrap().contains("notify"));
+
+    // A new backup starts from what is here, with nothing left to finish
+    world.put("skills/z/file", "local");
+    world.ok(&["notify", "on"]);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    world.fails(PULL);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    world.ok(&["backup", "init", "repo", text(&world.remote())]);
+    assert!(world.read("config.toml").unwrap().contains("notify"));
+    world.ok(PUSH);
 }

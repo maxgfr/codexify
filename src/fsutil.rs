@@ -4,6 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The start of the name of a file that is being written. A run that is killed
+/// leaves it behind.
+pub const TEMPORARY_PREFIX: &str = ".codexify-tmp-";
+
 pub fn read_or_empty(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(value) => Ok(value),
@@ -62,7 +66,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8], state_dir: &Path) -> Result<()> {
     }
     backup_before_write(path, state_dir)?;
     let parent = path.parent().context("target has no parent directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMPORARY_PREFIX)
+        .tempfile_in(parent)
         .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
     temp.as_file_mut().write_all(bytes)?;
     if let Some(metadata) = metadata {

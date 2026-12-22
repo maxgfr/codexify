@@ -88,6 +88,13 @@ pub fn doctor(paths: &Paths) -> Result<i32> {
             &mut failures,
         );
     }
+    if state.restoring.is_some() {
+        check(
+            "last restore was completed (run 'codexify backup pull' again)",
+            false,
+            &mut failures,
+        );
+    }
     let outcome = PushOutcome::load(paths);
     if !outcome.left_out.is_empty() {
         println!(

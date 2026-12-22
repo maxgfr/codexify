@@ -2,6 +2,7 @@ use crate::fsutil::{atomic_write, read_or_empty};
 use crate::paths::Paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ManagedState {
@@ -27,6 +28,20 @@ pub struct ManagedState {
     pub backup_auto: bool,
     #[serde(default)]
     pub backup_hooks: bool,
+    /// Set while a restore replaces files; still there when it was interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<Restoring>,
+}
+
+/// What an interrupted restore must know to finish.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Restoring {
+    /// Notifications were on, and are detached meanwhile
+    #[serde(default)]
+    pub notifications: bool,
+    /// Files that git excluded, which a half replaced `.gitignore` may not say
+    #[serde(default)]
+    pub excluded: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -113,6 +113,18 @@ fn merged_notifications(item: Option<&Item>) -> Item {
 }
 
 pub fn off(paths: &Paths) -> Result<()> {
+    detach(paths)?;
+    let mut state = ManagedState::load(paths)?;
+    if let Some(restoring) = state.restoring.as_mut().filter(|it| it.notifications) {
+        restoring.notifications = false;
+        state.save(paths)?;
+    }
+    println!("Notifications disabled and previous callbacks restored.");
+    Ok(())
+}
+
+/// `off`, without a word and without forgetting that a restore will need them.
+pub(crate) fn detach(paths: &Paths) -> Result<()> {
     let mut state = ManagedState::load(paths)?;
     let mut doc = codex_config::load(paths)?;
     let changed = restore_config(&mut doc, &mut state)?;
@@ -124,7 +136,6 @@ pub fn off(paths: &Paths) -> Result<()> {
         state.notifications_enabled = false;
         state.save(paths)?;
     }
-    println!("Notifications disabled and previous callbacks restored.");
     Ok(())
 }
 

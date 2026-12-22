@@ -3,12 +3,12 @@ use crate::exclusions::{
     Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, read_rules,
     same_file, topmost,
 };
-use crate::fsutil::{atomic_write, read_or_empty};
+use crate::fsutil::{TEMPORARY_PREFIX, atomic_write, backup_before_write, read_or_empty};
 use crate::git::Git;
 use crate::hooks;
 use crate::notify;
 use crate::paths::Paths;
-use crate::state::ManagedState;
+use crate::state::{ManagedState, Restoring};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,9 @@ pub struct BackupConfig {
 fn default_mode() -> RestoreMode {
     RestoreMode::Mirror
 }
+
+const INTERRUPTED: &str = "a restore was interrupted, so this configuration is a mix of two; run \
+     'codexify backup pull' again to finish it";
 
 /// How the last push went. Automation is silent, so this is where it speaks.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -231,6 +234,10 @@ pub fn init(paths: &Paths, backend: &str, target: &str, additive: bool) -> Resul
         },
     };
     config.save(paths)?;
+    // This configuration is what the new backup starts from
+    if let Some(restoring) = ManagedState::load(paths)?.restoring {
+        finish_restore(paths, &restoring)?;
+    }
     PushOutcome::update(paths, |outcome| {
         outcome.left_out.clear();
         outcome.exposed.clear();
@@ -257,6 +264,9 @@ pub fn status(paths: &Paths) -> Result<()> {
             outcome.print_ignored(&config.target);
         }
         Err(_) => println!("not configured"),
+    }
+    if state.restoring.is_some() {
+        println!("{INTERRUPTED}");
     }
     println!("auto = {}", state.backup_auto);
     println!("hooks = {}", state.backup_hooks);
@@ -340,6 +350,9 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
 }
 
 fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<()> {
+    if ManagedState::load(paths)?.restoring.is_some() {
+        bail!("{INTERRUPTED}. Nothing was pushed");
+    }
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
     let source = Source::read(paths)?;
@@ -552,12 +565,13 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
             .into_iter()
             .filter_entry(|entry| {
                 // A checkout's own history (stored as an empty submodule by the
-                // backup repository), installed dependencies, and the skills
-                // Codex ships and updates itself.
+                // backup repository), installed dependencies, what an interrupted
+                // write left, and the skills Codex ships and updates itself.
                 let name = entry.file_name();
                 // `.GIT` is one too on a file system that ignores case.
                 !name.eq_ignore_ascii_case(".git")
                     && name != "node_modules"
+                    && !name.to_string_lossy().starts_with(TEMPORARY_PREFIX)
                     && entry.path() != root.join("skills/.system")
             });
         for entry in entries {
@@ -1118,17 +1132,34 @@ struct RestorePlan {
     /// `.gitignore` files that stay as they are although the backup has another
     /// one, or none: git would no longer exclude a file that is left in place.
     kept_rules: Vec<PathBuf>,
+    /// What git excludes, before or after
+    excluded: BTreeSet<String>,
 }
 
 /// Files that git excludes, by the rules here or by the restored ones, are not
 /// touched: no backup holds them. Everything is compared as the file system does
 /// it, as `File` in the backup and `file` here may be one file.
-fn plan_restore(paths: &Paths, snapshot: &Path, mode: &RestoreMode) -> Result<RestorePlan> {
+fn plan_restore(
+    paths: &Paths,
+    snapshot: &Path,
+    mode: &RestoreMode,
+    interrupted: Option<&Restoring>,
+) -> Result<RestorePlan> {
     let backup: BTreeSet<_> = allowed_files(snapshot)?.into_iter().collect();
     if backup.is_empty() {
         bail!("backup has no allow-listed files; local data was not changed");
     }
-    let source = Source::read(paths)?;
+    let mut source = Source::read(paths)?;
+    // The rules may be half replaced
+    if let Some(interrupted) = interrupted {
+        source.excluded.extend(
+            source
+                .files
+                .iter()
+                .filter(|file| interrupted.excluded.contains(&*file.to_string_lossy()))
+                .cloned(),
+        );
+    }
     let excluded = &source.excluded;
     let mut here = BTreeMap::new();
     for file in &backup {
@@ -1190,6 +1221,19 @@ fn plan_restore(paths: &Paths, snapshot: &Path, mode: &RestoreMode) -> Result<Re
             .cloned()
             .collect();
         if more.is_empty() {
+            // Only after an interruption, when the backup changed since
+            if !exposed.is_empty() {
+                bail!(
+                    "a restore was interrupted, and git no longer ignores these files, so nothing \
+                     was changed: {}. Add a rule for them to a .gitignore, or move them out of \
+                     the Codex home, and run this again",
+                    exposed
+                        .iter()
+                        .map(|file| file.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             break after;
         }
         kept.extend(more);
@@ -1226,6 +1270,10 @@ fn plan_restore(paths: &Paths, snapshot: &Path, mode: &RestoreMode) -> Result<Re
     Ok(RestorePlan {
         write,
         delete,
+        excluded: excluded
+            .union(&excluded_after)
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect(),
         kept_rules: kept
             .iter()
             .map(|directory| directory.join(RULE_FILE))
@@ -1252,7 +1300,8 @@ fn local_spellings(root: &Path, local: &BTreeSet<PathBuf>, file: &Path) -> Vec<P
 }
 
 fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
-    let plan = plan_restore(paths, snapshot, &mode)?;
+    let mut state = ManagedState::load(paths)?;
+    let plan = plan_restore(paths, snapshot, &mode, state.restoring.as_ref())?;
     let mut changes = Vec::new();
     for path in &plan.write {
         ensure_restore_target(&paths.codex, path)?;
@@ -1286,20 +1335,35 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
             println!("  {}", path.display());
         }
     }
-    if changes.is_empty() {
+    if changes.is_empty() && state.restoring.is_none() {
         println!("Backup is already in sync.");
         return Ok(());
     }
-    println!("Restore diff:");
-    for change in &changes {
-        println!("  {change}");
+    if changes.is_empty() {
+        println!("The interrupted restore had no file left to change.");
+    } else {
+        println!("Restore diff:");
+        for change in &changes {
+            println!("  {change}");
+        }
+        if !yes && !confirm()? {
+            bail!("restore cancelled");
+        }
     }
-    if !yes && !confirm()? {
-        bail!("restore cancelled");
+    // From here on, a run that is cut short is taken up by the next one
+    let interrupted = state.restoring.take();
+    if interrupted.is_some() {
+        remove_temporary_files(&paths.codex)?;
     }
-    let state = ManagedState::load(paths)?;
+    let restoring = Restoring {
+        notifications: state.notifications_enabled
+            || interrupted.is_some_and(|earlier| earlier.notifications),
+        excluded: plan.excluded,
+    };
+    state.restoring = Some(restoring.clone());
+    state.save(paths)?;
     if state.notifications_enabled {
-        notify::off(paths)?;
+        notify::detach(paths)?;
     }
     if state.backup_hooks {
         remove_backup_hook(paths)?;
@@ -1315,15 +1379,41 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     }
     for path in &plan.delete {
         let target = paths.codex.join(path);
-        crate::fsutil::backup_before_write(&target, &paths.state)?;
+        backup_before_write(&target, &paths.state)?;
         fs::remove_file(target)?;
     }
+    finish_restore(paths, &restoring)
+}
+
+/// Attach what a restore detached, and forget about it.
+fn finish_restore(paths: &Paths, restoring: &Restoring) -> Result<()> {
     let executable = std::env::current_exe()?;
-    if state.notifications_enabled {
+    if restoring.notifications {
         notify::on(paths, &executable)?;
     }
-    if state.backup_hooks {
+    if ManagedState::load(paths)?.backup_hooks {
         install_backup_hook(paths, &executable)?;
+    }
+    let mut state = ManagedState::load(paths)?;
+    state.restoring = None;
+    state.save(paths)
+}
+
+/// What `atomic_write` leaves next to a file when it is killed.
+fn remove_temporary_files(root: &Path) -> Result<()> {
+    for directory in ["", "hooks", "rules", "skills"] {
+        let depth = if directory.is_empty() { 1 } else { usize::MAX };
+        let base = root.join(directory);
+        if !base.symlink_metadata().is_ok_and(|meta| meta.is_dir()) && !directory.is_empty() {
+            continue;
+        }
+        for entry in WalkDir::new(base).max_depth(depth) {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().is_file() && name.starts_with(TEMPORARY_PREFIX) {
+                fs::remove_file(entry.path())?;
+            }
+        }
     }
     Ok(())
 }

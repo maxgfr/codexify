@@ -161,7 +161,7 @@ codexify backup pull --additive  # show diff, ask, additive restore
 codexify backup import --yes     # non-interactive restore
 ```
 
-A restore keeps a local `.gitignore` when the one in the backup, or its absence, would expose a file that git ignores here, and says so. Whatever else it replaces or deletes is copied to `~/.codexify/backups` first.
+A restore keeps a local `.gitignore` when the one in the backup, or its absence, would expose a file that git ignores here, and says so. Whatever else it replaces or deletes is copied to `~/.codexify/backups` first. If a restore is interrupted, run `codexify backup pull` again: it finishes the work and turns your notifications and hooks back on. Until then nothing is pushed, as the configuration is a mix of two; `status` and `doctor` tell you.
 
 Before push, absolute home paths become the escaped portable `$CODEXIFY_HOME$` token and local Codexify callbacks are removed. Previous user notification settings and unrelated hooks are retained. Literal token text and binary assets round-trip safely; paths are expanded and callbacks reattached after restore. A secret scan blocks push and prints only file, line, and finding type—never the matched value. It is a heuristic, so always review what you back up. Public gists are rejected; a secret gist is unlisted, not encrypted. Prefer a private repository for confidential configuration.
 
