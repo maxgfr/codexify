@@ -128,6 +128,8 @@ What git excludes stays on this machine, so a `.env`, a data folder, or a virtua
 
 If an earlier version published an ignored file, the next push removes it from the current version and `status` and `doctor` say so, even when the file is gone from this machine. The history of the repository or gist still has it: change every secret in it, and to erase it delete that remote and run `codexify backup init` with a new one.
 
+> **Do not run `codexify backup pull` with a version older than 0.5.1 on a backup that a newer one pushed.** Those versions do not know about ignore rules: their restore deletes every ignored file that the backup does not hold, such as a skill's `.env`. Upgrade each machine first, or pull with `--additive`, which deletes nothing.
+
 They never include `auth.json`, sessions, history, logs, memories, goals, SQLite databases, caches, Browser/Computer Use data, plugin downloads, or any other unlisted file.
 
 Symbolic links are not followed during backup. Restores refuse to replace or traverse them, and an empty snapshot cannot erase an existing configuration.
