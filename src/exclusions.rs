@@ -318,7 +318,7 @@ impl Exclusions {
     }
 
     /// Those of `names` that a `.gitignore` of the Codex home takes back by name,
-    /// as `!.env` does and `!*` does not: the user knows about them.
+    /// as `!.env` does and `!*.local` does not: the user knows about them.
     pub(crate) fn named_back(&self, names: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
         let mut result = BTreeSet::new();
         let (rules, _) = self.rules_in(&directories(names))?;
@@ -481,15 +481,13 @@ struct Rule {
 }
 
 impl Rule {
+    /// With a wildcard it is about files in general, whatever else it spells out.
     fn names_a_file_back(&self) -> bool {
         let Some(pattern) = self.pattern.strip_prefix(b"!") else {
             return false;
         };
         let last = pattern.rsplit(|byte| *byte == b'/').next().unwrap_or(b"");
-        last.iter()
-            .filter(|byte| byte.is_ascii_alphanumeric())
-            .count()
-            >= 3
+        !last.is_empty() && !last.iter().any(|byte| b"*?[".contains(byte))
     }
 }
 

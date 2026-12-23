@@ -1705,6 +1705,29 @@ fn a_checkout_that_was_a_submodule_of_the_backup_does_not_stop_a_push() {
     }
 }
 
+#[test]
+fn a_pattern_with_a_wildcard_does_not_name_a_secret() {
+    // FR-006 `!*.local` counted as a word about `.env.local`.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.env.local", "PIN=1234");
+        for rule in ["!*.local", "!.env.*", "!.env.loca?", "!.env.loca[l]"] {
+            world.put("skills/x/.gitignore", &format!("{rule}\n"));
+            let message = world.fails(PUSH);
+            assert!(
+                message.contains("skills/x/.env.local"),
+                "{backend:?} {rule} {message}"
+            );
+        }
+        for rule in ["!.env.local", "!/.env.local"] {
+            world.put("skills/x/.gitignore", &format!("{rule}\n"));
+            world.ok(PUSH);
+            assert!(world.published().contains("skills/x/.env.local"), "{rule}");
+        }
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 
