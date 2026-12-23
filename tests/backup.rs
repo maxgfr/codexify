@@ -1731,32 +1731,56 @@ impl World {
         let names: Vec<_> = names.cloned().collect();
         let mut excluded = BTreeSet::new();
         let real = fs::canonicalize(&self.codex).unwrap();
-        // The Codex home on its own, the skill that is a checkout, and the
-        // checkout around the Codex home
-        for (directory, below, own) in [
-            (self.codex.clone(), "", Some(&own)),
-            (self.codex.join("skills/a"), "skills/a/", None),
-            (real.parent().unwrap().to_path_buf(), "", None),
-        ] {
-            if own.is_none() && !directory.join(".git").exists() {
+        // The Codex home on its own, the skill that is a checkout, and every
+        // checkout around the Codex home. The rules of a link are asked about in
+        // place of the global ones, as git does not read them there.
+        let linked = "skills/linked/";
+        let rules = format!(
+            "core.excludesFile={}",
+            self.codex.join(linked).join(".gitignore").display()
+        );
+        let mut repositories = vec![
+            (self.codex.clone(), String::new(), String::new(), Some(None)),
+            (
+                self.codex.join(linked),
+                linked.to_owned(),
+                String::new(),
+                Some(Some(rules)),
+            ),
+            (
+                self.codex.join("skills/a"),
+                "skills/a/".to_owned(),
+                String::new(),
+                None,
+            ),
+        ];
+        for top in real.ancestors().take_while(|top| *top != self.home) {
+            let above = real.strip_prefix(top).unwrap();
+            let above = if above == Path::new("") {
+                String::new()
+            } else {
+                format!("{}/", text(above))
+            };
+            repositories.push((top.to_path_buf(), String::new(), above, None));
+        }
+        for (directory, below, above, alone) in repositories {
+            if !directory.exists() || alone.is_none() && !directory.join(".git").exists() {
                 continue;
             }
-            let above = if own.is_none() && below.is_empty() {
-                format!("{}/", real.file_name().unwrap().to_str().unwrap())
-            } else {
-                String::new()
-            };
             let mut command = Command::new("git");
             self.environment(&mut command);
-            if let Some(own) = own {
+            if let Some(rules) = alone {
                 command
-                    .env("GIT_DIR", own)
+                    .env("GIT_DIR", &own)
                     .env("GIT_WORK_TREE", &directory)
                     .args(["-c", "core.bare=false"]);
+                if let Some(rules) = rules {
+                    command.args(["-c", &rules]);
+                }
             }
             let input: String = names
                 .iter()
-                .filter_map(|name| name.strip_prefix(below))
+                .filter_map(|name| name.strip_prefix(&below))
                 .map(|name| format!("{above}{name}\0"))
                 .collect();
             let list = self.temp.path().join("names");
@@ -1862,19 +1886,24 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
     world.configure();
     world.put("AGENTS.md", "# Agents");
     fs::create_dir_all(world.codex.join("skills/a")).unwrap();
+    let itself = random.below(2) == 0;
+    if itself {
+        world.git(&world.codex, &["init", "--quiet"]);
+    }
     let checkout = world.codex.join("skills/a");
     world.git(&checkout, &["init", "--quiet"]);
-    if random.below(2) == 0 {
-        world.git(&checkout, &["config", "core.excludesFile", "ignore.local"]);
+    let excludes = [None, Some("ignore.local"), Some("../../rules/for-a")][random.below(3)];
+    if let Some(rules) = excludes {
+        world.git(&checkout, &["config", "core.excludesFile", rules]);
     }
     if random.below(2) == 0 {
         world.git(&checkout, &["config", "core.ignoreCase", "false"]);
     }
-    // Git disregards it
-    let link = world.home.join("linked-rules");
-    write(&link, "!.local\n!*.log\n");
+    // Git disregards it, and it leads to a file that a backup may hold
+    let link = world.codex.join("skills/linked/.gitignore");
+    write(&world.codex.join("rules/linked"), "!.local\n!*.log\n");
     fs::create_dir_all(world.codex.join("skills/linked")).unwrap();
-    std::os::unix::fs::symlink(&link, world.codex.join("skills/linked/.gitignore")).unwrap();
+    std::os::unix::fs::symlink("../../rules/linked", link).unwrap();
     let hook = world.remote().join("hooks/pre-receive");
 
     let folders = [
@@ -1896,6 +1925,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         "SKILL.md",
         "é.log",
         ".codexify-tmp-mine",
+        ".env",
     ];
     let rules = [
         ".local\n",
@@ -1906,6 +1936,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         "sub/.local\n",
         "*\n!SKILL.md\n!.gitignore\n",
         "!.local\n",
+        "!.env\n",
         "é*\n",
         "*.log\n!KEEP.LOG\n",
         "/linked/skills/b/\n",
@@ -1918,12 +1949,21 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         world.codex.join("skills/a/sub/.gitignore"),
         world.codex.join("skills/b/.gitignore"),
         world.codex.join("skills/a/.git/info/exclude"),
-        world.codex.join("skills/a/ignore.local"),
         world.home.join("global-ignore"),
+        world.codex.join("rules/linked"),
     ];
     if around {
         places.push(world.home.join("dotfiles/.gitignore"));
         places.push(world.home.join("dotfiles/.git/info/exclude"));
+    }
+    places.extend(excludes.map(|rules| {
+        world.codex.join(match rules {
+            "ignore.local" => "skills/a/ignore.local",
+            _ => "rules/for-a",
+        })
+    }));
+    if itself {
+        places.push(world.codex.join(".git/info/exclude"));
     }
     world.global_rules("");
 
@@ -1999,10 +2039,23 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
                         || refused
                         || killed
                         || said.contains("interrupted")
-                        || said.contains("git ignores every"),
+                        || said.contains("git ignores every")
+                        || said.contains("usually hold secrets"),
                     "{context}: {said}"
                 );
                 pushes += usize::from(success);
+                let is_secret =
+                    |name: &&String| name.ends_with("/.env") && !excluded.contains(*name);
+                let secrets: Vec<_> = files.keys().filter(is_secret).collect();
+                if said.contains("usually hold secrets") {
+                    assert!(!secrets.is_empty(), "{context}: {said}");
+                    for name in secrets {
+                        fs::remove_file(world.codex.join(name)).unwrap();
+                    }
+                } else if success && !secrets.is_empty() {
+                    let mentioned = rules_now.iter().any(|(_, rule)| rule.contains("!.env"));
+                    assert!(mentioned, "{context}: published {secrets:?}");
+                }
                 if killed && world.backend == Backend::Gist {
                     continue;
                 }
@@ -2055,6 +2108,14 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
                         (success, said) = world.run(&["backup", "pull", "--yes", "--additive"]);
                     }
                     _ => (success, said) = world.run(PULL),
+                }
+                for (place, rule) in &rules_now {
+                    assert_eq!(
+                        fs::read_to_string(place).ok().as_ref(),
+                        Some(rule),
+                        "{context}: {}\n{said}",
+                        place.display()
+                    );
                 }
                 let after = world.local_files();
                 let copies = world.kept_copies();
