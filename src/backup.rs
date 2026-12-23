@@ -1850,54 +1850,69 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         temporary: temporary.values().cloned().collect(),
         notifications: state.notifications_enabled
             || interrupted.is_some_and(|earlier| earlier.notifications),
-        excluded: plan.excluded,
+        excluded: plan.excluded.clone(),
     };
+    let mut journal = Journal::new(paths, &temporary)?;
     state.restoring = Some(restoring.clone());
     state.save(paths)?;
+    let Err(reason) = apply(paths, snapshot, &plan, &state, &mut journal) else {
+        return finish_restore(paths, &restoring);
+    };
+    // An earlier run that was cut short is still not finished
+    let undone = journal.undo().and_then(|()| {
+        if goes_on {
+            Ok(())
+        } else {
+            finish_restore(paths, &restoring)
+        }
+    });
+    Err(match undone {
+        Ok(()) => reason.context("the restore was undone, and nothing is changed"),
+        Err(error) => reason.context(format!(
+            "the restore stopped half way and could not be undone ({error:#}). Once that is \
+             fixed, run 'codexify backup pull' again to finish it"
+        )),
+    })
+}
+
+/// Do what `plan` says. Whatever goes wrong, the caller has `journal` to undo it.
+fn apply(
+    paths: &Paths,
+    snapshot: &Path,
+    plan: &RestorePlan,
+    state: &ManagedState,
+    journal: &mut Journal,
+) -> Result<()> {
     if state.notifications_enabled {
         notify::detach(paths)?;
     }
     if state.backup_hooks {
         remove_backup_hook(paths)?;
     }
-    let mut journal = Journal::new(paths, &temporary)?;
     let mut written: BTreeMap<_, &PathBuf> = BTreeMap::new();
-    let mut refused = None;
     for path in &plan.write {
         let target = paths.codex.join(path);
         // Only the file system of the target knows which names are one
         if let Some(other) = identity(&target).and_then(|file| written.get(&file)) {
-            refused = Some(anyhow::anyhow!(one_file(other, path, &paths.codex)));
-            break;
+            bail!(one_file(other, path, &paths.codex));
         }
         journal.note(path)?;
         let bytes = fs::read(snapshot.join(path))?;
         let restored = decode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
-        let temporary = paths.codex.join(&temporary[path]);
+        let temporary = paths.codex.join(&journal.temporary[path]);
         atomic_write_through(&target, &restored, &paths.state, Some(&temporary))?;
         if lacks_executable_bit(paths, snapshot, path) {
             make_executable(&target)?;
         }
         written.extend(identity(&target).map(|file| (file, path)));
     }
-    if refused.is_none() {
-        for path in &plan.delete {
-            let target = paths.codex.join(path);
-            journal.note(path)?;
-            backup_before_write(&target, &paths.state)?;
-            fs::remove_file(target)?;
-        }
-        refused = plan.before.check(paths).err();
+    for path in &plan.delete {
+        let target = paths.codex.join(path);
+        journal.note(path)?;
+        backup_before_write(&target, &paths.state)?;
+        fs::remove_file(&target).with_context(|| format!("cannot delete {}", target.display()))?;
     }
-    if let Some(reason) = refused {
-        journal.undo()?;
-        // An earlier run that was cut short is still not finished
-        if !goes_on {
-            finish_restore(paths, &restoring)?;
-        }
-        return Err(reason.context("the restore was undone, and nothing is changed"));
-    }
-    finish_restore(paths, &restoring)
+    plan.before.check(paths)
 }
 
 /// The files as they were before a restore, to put them back.
@@ -1907,6 +1922,8 @@ struct Journal<'a> {
     copies: tempfile::TempDir,
     /// In order, and whether there was a file
     noted: Vec<(PathBuf, bool)>,
+    /// Those that were not there
+    folders: BTreeSet<PathBuf>,
 }
 
 impl<'a> Journal<'a> {
@@ -1916,6 +1933,7 @@ impl<'a> Journal<'a> {
             temporary,
             copies: tempfile::tempdir()?,
             noted: Vec::new(),
+            folders: BTreeSet::new(),
         })
     }
 
@@ -1927,28 +1945,46 @@ impl<'a> Journal<'a> {
         let file = self.paths.codex.join(path);
         let exists = file.is_file();
         if exists {
-            fs::copy(file, self.copy(self.noted.len()))?;
+            fs::copy(&file, self.copy(self.noted.len()))?;
         }
+        let missing = file.ancestors().skip(1).take_while(|it| !it.exists());
+        self.folders.extend(missing.map(Path::to_path_buf));
         self.noted.push((path.to_path_buf(), exists));
         Ok(())
     }
 
+    /// As much as can be, whatever goes wrong with one file.
     fn undo(&self) -> Result<()> {
+        let mut result = Ok(());
         for (index, (path, existed)) in self.noted.iter().enumerate().rev() {
-            let file = self.paths.codex.join(path);
-            if *existed {
-                let copy = self.copy(index);
-                let temporary = self.paths.codex.join(&self.temporary[path]);
-                atomic_write_through(
-                    &file,
-                    &fs::read(&copy)?,
-                    &self.paths.state,
-                    Some(&temporary),
-                )?;
-                fs::set_permissions(&file, fs::metadata(&copy)?.permissions())?;
-            } else if file.is_file() {
+            result = result.and(self.put_back(index, path, *existed));
+        }
+        // Those that hold something else stay
+        for folder in self.folders.iter().rev() {
+            let _ = fs::remove_dir(folder);
+        }
+        result
+    }
+
+    fn put_back(&self, index: usize, path: &Path, existed: bool) -> Result<()> {
+        let file = self.paths.codex.join(path);
+        if !existed {
+            if file.is_file() {
                 fs::remove_file(&file)?;
             }
+            return Ok(());
+        }
+        let copy = self.copy(index);
+        let temporary = self.paths.codex.join(&self.temporary[path]);
+        atomic_write_through(
+            &file,
+            &fs::read(&copy)?,
+            &self.paths.state,
+            Some(&temporary),
+        )?;
+        let permissions = fs::metadata(&copy)?.permissions();
+        if fs::metadata(&file)?.permissions() != permissions {
+            fs::set_permissions(&file, permissions)?;
         }
         Ok(())
     }

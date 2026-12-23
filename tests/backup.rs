@@ -1211,12 +1211,23 @@ fn an_exposed_file_is_reported_when_only_an_earlier_version_of_the_gist_has_it()
     fs::rename(&away, &commits).unwrap();
 }
 
-/// Restore in a way that fails halfway, at a folder that cannot be written.
-fn interrupt(world: &World, args: &[&str], folder: &str) {
-    let folder = world.codex.join(folder);
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
-    world.fails(args);
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+/// Restore, and be killed once the files are there and git is asked about them. An
+/// error is no interruption: it is undone.
+fn interrupt(world: &World, args: &[&str]) {
+    let reached = world.temp.path().join("reached");
+    world.script(
+        "git",
+        &format!(
+            "if grep -q restoring '{}' 2>/dev/null; then\n: > '{}'\nexec /bin/sleep 60\nfi\n\
+             PATH=${{PATH#*:}}\nexec git \"$@\"",
+            world.state.join("state.json").display(),
+            reached.display()
+        ),
+    );
+    kill(world, args, || reached.exists());
+    fs::remove_file(world.bin.join("git")).unwrap();
+    fs::remove_file(reached).unwrap();
+    assert!(world.is_restoring());
 }
 
 #[test]
@@ -1229,11 +1240,7 @@ fn an_interrupted_restore_goes_on_as_it_began() {
         world.ok(PUSH);
         world.put("skills/z/file", "local");
         world.put("skills/mine/file", "only here");
-        interrupt(
-            &world,
-            &["backup", "pull", "--yes", "--additive"],
-            "skills/z",
-        );
+        interrupt(&world, &["backup", "pull", "--yes", "--additive"]);
         let status = world.ok(&["backup", "status"]);
         world.ok(PULL);
         assert_eq!(world.read("skills/z/file").as_deref(), Some("backup"));
@@ -1262,7 +1269,7 @@ fn an_interrupted_restore_deletes_no_file_but_its_own() {
         world.put("skills/x/.codexify-tmp-notes", "ignored");
         world.put("skills/y/.codexify-tmp-notes", "mine");
         let additive = ["backup", "pull", "--yes", "--additive"];
-        interrupt(&world, &additive, "skills/z");
+        interrupt(&world, &additive);
         // What it was writing when it was killed
         let state: Value =
             serde_json::from_str(&fs::read_to_string(world.state.join("state.json")).unwrap())
@@ -1768,6 +1775,73 @@ fn an_error_in_the_configuration_does_not_show_its_line() {
         world.put("config.toml", "model = \"two\"\n");
         world.ok(PULL);
         assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Agents"));
+    }
+}
+
+#[test]
+fn a_restore_that_fails_half_way_is_undone() {
+    // FR-006 an error after the first file left a mix of two configurations.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("hooks/new/run", "from the backup");
+        world.put("skills/x/SKILL.md", "from the backup");
+        world.ok(PUSH);
+        fs::remove_dir_all(world.codex.join("hooks")).unwrap();
+        world.put("AGENTS.md", "# Changed");
+        world.put("skills/x/SKILL.md", "local");
+        world.put("skills/mine", "local");
+        world.ok(&["notify", "on"]);
+        let before = world.local_files();
+        let folder = world.codex.join("skills/x");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let message = world.fails(PULL);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            message.contains("undone") && message.contains("skills/x"),
+            "{backend:?} {message}"
+        );
+        assert_eq!(world.local_files(), before, "{backend:?}");
+        assert!(!world.codex.join("hooks").exists());
+        assert!(!world.is_restoring());
+        world.ok(PULL);
+        assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Agents"));
+        assert!(world.read("skills/mine").is_none());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_and_a_folder_that_meet_change_nothing() {
+    // FR-006 `File` was written, then the folder `file` had no place, now and in
+    // every run after.
+    let mut world = World::new(Backend::Gist);
+    let volume = Volume::new(&world);
+    let here = world.codex.clone();
+    let temporary = volume.0.join("tmp");
+    fs::create_dir(&temporary).unwrap();
+    let run = |args: &[&str], world: &World| {
+        let output = world.command(args).env("TMPDIR", &temporary).output();
+        let output = output.unwrap();
+        (output.status.success(), said(&output))
+    };
+    world.codex = volume.0.join("codex");
+    world.put("AGENTS.md", "# Agents");
+    world.put("skills/x/File", "one");
+    world.put("skills/x/file/data", "two");
+    let (success, message) = run(PUSH, &world);
+    assert!(success, "{message}");
+    world.apply_request();
+    assert_eq!(world.published().len(), 3);
+    world.codex = here;
+    world.put("AGENTS.md", "# Changed");
+    let before = world.local_files();
+    for _ in 0..2 {
+        let (success, message) = run(PULL, &world);
+        assert!(!success && message.contains("skills/x/file"), "{message}");
+        assert_eq!(world.local_files(), before);
+        assert!(!world.codex.join("skills").exists());
+        assert!(!world.is_restoring());
     }
 }
 
