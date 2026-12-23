@@ -6,9 +6,9 @@
 //!
 //! - the Codex home taken as a repository of its own: its `.gitignore`, the ones
 //!   below it, and the user's global rules;
-//! - the checkout that holds the Codex home, when `~/.codex` is linked into one:
-//!   the `.gitignore` files above it, `.git/info/exclude` and the
-//!   `core.excludesFile` of that checkout;
+//! - every checkout that holds the Codex home, such as dotfiles it is linked into,
+//!   and one around that: the `.gitignore` files above it, `.git/info/exclude` and
+//!   the `core.excludesFile` of each;
 //! - a skill that is a checkout: its `.git/info/exclude` and `core.excludesFile`.
 //!
 //! Git gives each answer itself, in two ways that are added up. A checkout is
@@ -44,9 +44,8 @@ pub(crate) type Rules = BTreeMap<PathBuf, Vec<u8>>;
 
 pub(crate) struct Exclusions {
     paths: Paths,
-    /// `None` when git is missing, and nothing here needed it yet.
-    scratch: Option<Scratch>,
-    /// The Codex home on its own, then the checkout that holds it
+    scratch: Scratch,
+    /// The Codex home on its own, then the checkouts that hold it
     around: Vec<Rc<Repository>>,
     /// The checkouts below, by directory. They are looked for where a question is
     /// asked, so that one without any file to back up is not missed.
@@ -76,56 +75,51 @@ struct Repository {
     excludes_file: Vec<u8>,
     /// `core.ignoreCase`
     ignores_case: bool,
-    /// Where the rules and the configuration come from, `.gitignore` files aside
+    /// Where the rules and the configuration come from: files, and the folders git
+    /// keeps its own in. The `.gitignore` files below are not among them.
     sources: Vec<PathBuf>,
 }
+
+/// Everything that decides what is excluded, by where it comes from. While it
+/// stays the same, so does the answer about any file, even one that is not there
+/// yet.
+pub(crate) type Protection = BTreeMap<(PathBuf, &'static str), Vec<u8>>;
 
 impl Exclusions {
     /// `local` are the allow-listed files of the Codex home.
     pub(crate) fn new(paths: &Paths, local: &BTreeSet<PathBuf>) -> Result<Self> {
-        let mut result = Self {
-            paths: paths.clone(),
-            scratch: None,
-            around: Vec::new(),
-            below: RefCell::default(),
-            ignores_case: ignores_case(&paths.codex, local.first()),
-        };
+        let ignores_case = ignores_case(&paths.codex, local.first());
         let home = match fs::canonicalize(&paths.codex) {
             Ok(home) => home,
             Err(error) if error.kind() == ErrorKind::NotFound => paths.codex.clone(),
             Err(error) => return Err(error.into()),
         };
-        let mut enclosing = None;
-        for top in home.ancestors() {
-            if is_checkout(top)? {
-                enclosing = Some(top);
-                break;
-            }
-        }
-        let Some(program) = command::find("git") else {
-            if !local.is_empty() || enclosing.is_some() {
-                bail!(NO_GIT);
-            }
-            result.require_git_for(local)?;
-            return Ok(result);
-        };
+        let program = command::find("git").context(NO_GIT)?;
         let scratch = Scratch::new(program.clone())?;
         // As if it were a repository, a relative `core.excludesFile` included
         let git = scratch.git(scratch.directory.path());
         let configuration = Configuration::read(&git, &paths.codex, paths)?;
-        result.around.push(Rc::new(Repository {
+        let own = Repository {
             // What the user's template for new repositories puts there
             exclude: read_rule_file(&scratch.git_directory().join("info/exclude"))?
                 .unwrap_or_default(),
             excludes_file: configuration.excludes_file,
-            ignores_case: result.ignores_case,
+            ignores_case,
             sources: configuration.sources,
             ..Repository::default()
-        }));
-        if let Some(top) = enclosing {
-            result.add_enclosing(&program, top, home.strip_prefix(top)?)?;
+        };
+        let mut result = Self {
+            paths: paths.clone(),
+            scratch,
+            around: vec![Rc::new(own)],
+            below: RefCell::default(),
+            ignores_case,
+        };
+        for top in home.ancestors() {
+            if git_directory(top)?.is_some() {
+                result.add_enclosing(&program, top, home.strip_prefix(top)?)?;
+            }
         }
-        result.scratch = Some(scratch);
         Ok(result)
     }
 
@@ -136,6 +130,7 @@ impl Exclusions {
         for directory in prefix.ancestors().skip(1) {
             let path = top.join(directory).join(RULE_FILE);
             if let Some(content) = read_rule_file(&path)? {
+                repository.sources.push(path.clone());
                 if path.is_symlink() {
                     linked.push(Repository {
                         prefix: prefix.to_path_buf(),
@@ -159,23 +154,6 @@ impl Exclusions {
         Ok(())
     }
 
-    /// Stop when git is missing and there are rules about `names`, or about the
-    /// Codex home.
-    pub(crate) fn require_git_for(&self, names: &BTreeSet<PathBuf>) -> Result<()> {
-        if self.scratch.is_some() {
-            return Ok(());
-        }
-        let mut directories = directories(names);
-        directories.insert(PathBuf::new());
-        for directory in directories {
-            let directory = self.paths.codex.join(directory);
-            if directory.join(RULE_FILE).symlink_metadata().is_ok() || is_checkout(&directory)? {
-                bail!(NO_GIT);
-            }
-        }
-        Ok(())
-    }
-
     /// Which of `names` are excluded as things are. The files need not exist, so
     /// that what a backup holds can be asked about too. `added` are `.gitignore`
     /// files for directories that have none here.
@@ -185,7 +163,7 @@ impl Exclusions {
         added: &Rules,
     ) -> Result<BTreeSet<PathBuf>> {
         let mut excluded = self.with(names, added)?;
-        for repository in self.repositories_for(names)? {
+        for repository in self.repositories_in(&directories(names))? {
             excluded.append(&mut repository.excluded_in_place(repository.places(names))?);
         }
         Ok(excluded)
@@ -201,22 +179,16 @@ impl Exclusions {
         if names.is_empty() {
             return Ok(excluded);
         }
-        let scratch = self.scratch.as_ref().context(NO_GIT)?;
+        let (here, linked) = self.rules_in(&directories(names))?;
         let mut rules = added.clone();
-        let mut linked = Rules::new();
-        for directory in directories(names) {
-            let path = self.paths.codex.join(&directory).join(RULE_FILE);
-            if let Some(content) = read_rule_file(&path)? {
-                if path.is_symlink() {
-                    linked.insert(directory, content);
-                } else {
-                    rules.insert(directory, content);
-                }
-            }
-        }
-        for (index, repository) in self.repositories_for(names)?.iter().enumerate() {
+        rules.extend(here);
+        for (index, repository) in self
+            .repositories_in(&directories(names))?
+            .iter()
+            .enumerate()
+        {
             if index == 0 || repository.adds_to(&self.around[0], &rules) {
-                scratch.ask(repository, names, &rules, &mut excluded)?;
+                self.scratch.ask(repository, names, &rules, &mut excluded)?;
             }
         }
         let alone = Repository {
@@ -224,62 +196,125 @@ impl Exclusions {
             ..Repository::default()
         };
         for rule in linked {
-            scratch.ask(&alone, names, &Rules::from([rule]), &mut excluded)?;
+            self.scratch
+                .ask(&alone, names, &Rules::from([rule]), &mut excluded)?;
         }
         Ok(excluded)
     }
 
-    fn repositories_for(&self, names: &BTreeSet<PathBuf>) -> Result<Vec<Rc<Repository>>> {
+    /// The `.gitignore` files in `directories`, and those that are links.
+    fn rules_in(&self, directories: &BTreeSet<PathBuf>) -> Result<(Rules, Rules)> {
+        let (mut rules, mut linked) = (Rules::new(), Rules::new());
+        for directory in directories {
+            let path = self.paths.codex.join(directory).join(RULE_FILE);
+            if let Some(content) = read_rule_file(&path)? {
+                let kind = if path.is_symlink() {
+                    &mut linked
+                } else {
+                    &mut rules
+                };
+                kind.insert(directory.clone(), content);
+            }
+        }
+        Ok((rules, linked))
+    }
+
+    fn repositories_in(&self, directories: &BTreeSet<PathBuf>) -> Result<Vec<Rc<Repository>>> {
         let mut result = self.around.clone();
-        let Some(scratch) = &self.scratch else {
-            return Ok(result);
-        };
         let mut known = self.below.borrow_mut();
-        for directory in directories(names) {
+        for directory in directories {
             if directory == Path::new("") {
                 continue;
             }
-            if !known.contains_key(&directory) {
-                let top = self.paths.codex.join(&directory);
-                let repository = if is_checkout(&top)? {
-                    let mut repository = Repository::load(&scratch.program, &self.paths, &top)?;
-                    repository.below.clone_from(&directory);
+            if !known.contains_key(directory) {
+                let top = self.paths.codex.join(directory);
+                let repository = if git_directory(&top)?.is_some() {
+                    let program = &self.scratch.program;
+                    let mut repository = Repository::load(program, &self.paths, &top)?;
+                    repository.below.clone_from(directory);
                     Some(Rc::new(repository))
                 } else {
                     None
                 };
                 known.insert(directory.clone(), repository);
             }
-            result.extend(known[&directory].clone());
+            result.extend(known[directory].clone());
         }
         Ok(result)
     }
 
-    /// Those of `files` that say what is excluded: each `.gitignore`, and what
-    /// the configuration of a repository names inside the Codex home. A restore
-    /// leaves them alone.
-    pub(crate) fn rule_files(&self, files: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
+    /// Those of `files` that say what is excluded, wherever they are: each
+    /// `.gitignore`, what one links to, what the configuration of a repository
+    /// names or is read from, and what git keeps for itself. A restore leaves them
+    /// alone. `directories` are all those of the Codex home, as a checkout without
+    /// any file has rules too, for the files to come.
+    pub(crate) fn rule_files(
+        &self,
+        files: &BTreeSet<PathBuf>,
+        directories: &BTreeSet<PathBuf>,
+    ) -> Result<BTreeSet<PathBuf>> {
         if files.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let sources: BTreeSet<_> = self
-            .repositories_for(files)?
-            .iter()
-            .flat_map(|repository| &repository.sources)
-            .filter_map(|source| fs::canonicalize(source).ok())
-            .collect();
         let home = fs::canonicalize(&self.paths.codex)?;
-        let inside = sources.iter().any(|source| source.starts_with(&home));
+        let (_, linked) = self.rules_in(directories)?;
+        let repositories = self.repositories_in(directories)?;
+        let sources: BTreeSet<_> = repositories
+            .iter()
+            .flat_map(|repository| repository.sources.iter().cloned())
+            .chain(
+                linked
+                    .keys()
+                    .map(|directory| home.join(directory).join(RULE_FILE)),
+            )
+            .filter_map(|source| fs::canonicalize(source).ok())
+            .filter(|source| source.starts_with(&home))
+            .collect();
         Ok(files
             .iter()
             .filter(|file| {
                 self.is_rule_file(file)
-                    || inside
+                    || !sources.is_empty()
                         && fs::canonicalize(home.join(file))
-                            .is_ok_and(|file| sources.contains(&file))
+                            .is_ok_and(|file| file.ancestors().any(|part| sources.contains(part)))
             })
             .cloned()
             .collect())
+    }
+
+    /// See `Protection`.
+    pub(crate) fn protection(&self, directories: &BTreeSet<PathBuf>) -> Result<Protection> {
+        let mut result = Protection::new();
+        let (rules, linked) = self.rules_in(directories)?;
+        for (kind, rules) in [("rules", rules), ("linked rules", linked)] {
+            result.extend(
+                rules
+                    .into_iter()
+                    .map(|(path, content)| ((path, kind), content)),
+            );
+        }
+        for (index, repository) in self.repositories_in(directories)?.into_iter().enumerate() {
+            // One around the Codex home is known by its place in the list
+            let place = if index < self.around.len() {
+                PathBuf::from(format!("/{index}"))
+            } else {
+                repository.below.clone()
+            };
+            for (directory, content) in &repository.above {
+                result.insert((place.join(directory), "rules above"), content.clone());
+            }
+            result.insert((place.clone(), "exclude"), repository.exclude.clone());
+            result.insert(
+                (place.clone(), "excludes file"),
+                repository.excludes_file.clone(),
+            );
+            // For the Codex home on its own, it is only what the file system does
+            if repository.checkout.is_some() {
+                let ignores_case = repository.ignores_case.to_string();
+                result.insert((place, "ignores case"), ignores_case.into_bytes());
+            }
+        }
+        Ok(result)
     }
 
     /// Whether git reads the file at `path` as rules.
@@ -323,9 +358,14 @@ impl Repository {
             let exclude = git.bytes(&["rev-parse", "--git-path", "info/exclude"])?;
             let exclude = path_from_git(exclude.strip_suffix(b"\n").unwrap_or(&exclude))?;
             let exclude = top.join(exclude);
+            // What it is worth without `HEAD` or `commondir`, for a folder of git
+            // that is elsewhere
+            let mut folders: Vec<_> = git_directory(top)?.into_iter().collect();
+            folders.extend(exclude.ancestors().nth(2).map(Path::to_path_buf));
             let mut configuration = Configuration::read(&git, top, paths)?;
             let content = read_rule_file(&exclude)?.unwrap_or_default();
             configuration.sources.push(exclude);
+            configuration.sources.extend(folders);
             Ok(Self {
                 exclude: content,
                 excludes_file: configuration.excludes_file,
@@ -405,6 +445,53 @@ fn unreadable(top: &Path) -> String {
     )
 }
 
+/// See `Scratch::lay_out`.
+struct LaidOut {
+    directory: tempfile::TempDir,
+    git: Git,
+    /// By name, where each file is
+    placed: Vec<(PathBuf, PathBuf)>,
+    waiting: Vec<(PathBuf, PathBuf)>,
+}
+
+/// The last rule that matches a file.
+struct Rule {
+    source: PathBuf,
+    line: usize,
+    pattern: Vec<u8>,
+}
+
+/// `name` ends with a zero byte.
+fn deciding_rule(git: &Git, name: &[u8]) -> Result<Option<Rule>> {
+    let mut child = git
+        .command(&["check-ignore", "--no-index", "--verbose", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("failed to open git stdin")?
+        .write_all(name)?;
+    let output = child.wait_with_output()?;
+    match output.status.code() {
+        Some(0 | 1) if output.stdout.is_empty() => return Ok(None),
+        Some(0 | 1) => {}
+        _ => bail!("git check-ignore failed"),
+    }
+    let mut fields = output.stdout.split(|byte| *byte == 0);
+    let (Some(source), Some(line), Some(pattern)) = (fields.next(), fields.next(), fields.next())
+    else {
+        bail!("git check-ignore gave no rule");
+    };
+    Ok(Some(Rule {
+        source: path_from_git(source)?,
+        line: std::str::from_utf8(line)?.parse()?,
+        pattern: pattern.to_vec(),
+    }))
+}
+
 impl Scratch {
     fn new(program: PathBuf) -> Result<Self> {
         let scratch = Self {
@@ -462,16 +549,15 @@ impl Scratch {
         Ok(())
     }
 
-    /// Add those of `names` that are excluded. Returns the ones that have no
-    /// place next to the others, such as a file where another one needs a
-    /// directory: a remote's history can hold both.
-    fn walk(
+    /// A tree of empty files at the places of `names`, with the rules. Left out are
+    /// the ones that have no place next to the others, such as a file where another
+    /// one needs a directory: a remote's history can hold both.
+    fn lay_out(
         &self,
         repository: &Repository,
         names: Vec<(PathBuf, PathBuf)>,
         rules: &Rules,
-        excluded: &mut BTreeSet<PathBuf>,
-    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+    ) -> Result<LaidOut> {
         let directory = tempfile::tempdir_in(self.directory.path())?;
         let tree = directory.path();
         let git = self
@@ -520,6 +606,28 @@ impl Scratch {
             }
         }
 
+        Ok(LaidOut {
+            directory,
+            git,
+            placed,
+            waiting,
+        })
+    }
+
+    /// Add those of `names` that are excluded. Returns the ones to lay out again.
+    fn walk(
+        &self,
+        repository: &Repository,
+        names: Vec<(PathBuf, PathBuf)>,
+        rules: &Rules,
+        excluded: &mut BTreeSet<PathBuf>,
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let LaidOut {
+            directory,
+            git,
+            placed,
+            waiting,
+        } = self.lay_out(repository, names, rules)?;
         let listed = git.bytes(&[
             "ls-files",
             "--others",
@@ -529,7 +637,7 @@ impl Scratch {
         ])?;
         for name in listed.split(|byte| *byte == 0) {
             if !name.is_empty() {
-                fs::remove_file(tree.join(path_from_git(name)?))?;
+                fs::remove_file(directory.path().join(path_from_git(name)?))?;
             }
         }
         for (name, path) in placed {
@@ -560,39 +668,22 @@ impl Scratch {
             fs::write(tree.join(directory).join(RULE_FILE), content)?;
         }
         loop {
-            let mut child = git
-                .command(&["check-ignore", "--no-index", "--verbose", "-z", "--stdin"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            child
-                .stdin
-                .take()
-                .context("failed to open git stdin")?
-                .write_all(&folder)?;
-            let output = child.wait_with_output()?;
-            match output.status.code() {
-                Some(1) => return Ok(()),
-                Some(0) => {}
-                _ => bail!("git check-ignore failed"),
-            }
-            let mut fields = output.stdout.split(|byte| *byte == 0);
-            let (Some(source), Some(line), Some(pattern)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                bail!("git check-ignore gave no rule");
+            let Some(rule) = deciding_rule(git, &folder)? else {
+                return Ok(());
             };
-            if pattern.starts_with(b"!") {
+            if rule.pattern.starts_with(b"!") {
                 return Ok(());
             }
-            let source = tree.join(path_from_git(source)?);
-            let line: usize = std::str::from_utf8(line)?.parse()?;
+            let source = tree.join(rule.source);
             let content = fs::read(&source)?;
             let mut lines: Vec<_> = content.split(|byte| *byte == b'\n').collect();
-            match line.checked_sub(1).and_then(|index| lines.get_mut(index)) {
-                Some(rule) if !rule.is_empty() && source.starts_with(self.directory.path()) => {
-                    *rule = b"";
+            match rule
+                .line
+                .checked_sub(1)
+                .and_then(|index| lines.get_mut(index))
+            {
+                Some(line) if !line.is_empty() && source.starts_with(self.directory.path()) => {
+                    *line = b"";
                 }
                 _ => bail!("git check-ignore named a rule that is not there"),
             }
@@ -656,25 +747,30 @@ pub(crate) fn topmost(names: &BTreeSet<PathBuf>, excluded: &BTreeSet<PathBuf>) -
 
 /// Whether two paths lead to one file, whatever their spelling.
 pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let identity = |path: &Path| path.metadata().map(|meta| (meta.dev(), meta.ino())).ok();
-        identity(left).is_some_and(|left| Some(left) == identity(right))
-    }
-    #[cfg(not(unix))]
-    fs::canonicalize(left).is_ok_and(|left| Some(left) == fs::canonicalize(right).ok())
+    identity(left).is_some_and(|left| Some(left) == identity(right))
 }
 
-/// Whether a name in `root` can be written in another case. An empty `root` is
-/// taken to be like the folder that holds it.
+#[cfg(unix)]
+pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().map(|meta| (meta.dev(), meta.ino())).ok()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn identity(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok()
+}
+
+/// Whether a name in `root` can be written in another case. Without any, `root` is
+/// taken to be like the folder that holds it, or will.
 fn ignores_case(root: &Path, existing: Option<&PathBuf>) -> bool {
-    let (folder, name) = match existing.and_then(|existing| existing.iter().next()) {
-        Some(name) => (root, name),
-        None => match (root.parent(), root.file_name()) {
-            (Some(folder), Some(name)) => (folder, name),
-            _ => return false,
-        },
+    let within = existing.and_then(|existing| Some((root, existing.iter().next()?)));
+    let above = root
+        .ancestors()
+        .filter(|folder| folder.exists())
+        .find_map(|folder| Some((folder.parent()?, folder.file_name()?)));
+    let Some((folder, name)) = within.or(above) else {
+        return false;
     };
     let swapped: String = name
         .to_string_lossy()
@@ -690,25 +786,27 @@ fn ignores_case(root: &Path, existing: Option<&PathBuf>) -> bool {
     same_file(&folder.join(name), &folder.join(swapped))
 }
 
-/// Whether git would take `directory` for the top of a checkout. A `.git` file
-/// that leads nowhere is what a copied submodule leaves: it has no rules.
-fn is_checkout(directory: &Path) -> Result<bool> {
+/// Where git keeps its own files for the checkout at `directory`, if it is one. A
+/// `.git` file that leads nowhere is what a copied submodule leaves: it has no
+/// rules.
+fn git_directory(directory: &Path) -> Result<Option<PathBuf>> {
     let git = directory.join(".git");
     match fs::metadata(&git) {
-        Ok(metadata) if metadata.is_dir() => Ok(git.join("HEAD").symlink_metadata().is_ok()),
+        Ok(metadata) if metadata.is_dir() => {
+            let is_checkout = git.join("HEAD").symlink_metadata().is_ok();
+            Ok(is_checkout.then_some(git))
+        }
         Ok(_) => {
             let content = fs::read(&git)
                 .with_context(|| format!("cannot read {}; make it readable", git.display()))?;
-            let content = content.trim_ascii_end();
-            Ok(match content.strip_prefix(b"gitdir:") {
-                Some(target) => directory
-                    .join(path_from_git(target.trim_ascii_start())?)
-                    .exists(),
-                None => false,
-            })
+            let Some(target) = content.trim_ascii_end().strip_prefix(b"gitdir:") else {
+                return Ok(None);
+            };
+            let target = directory.join(path_from_git(target.trim_ascii_start())?);
+            Ok(target.exists().then_some(target))
         }
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => {
             Err(error).with_context(|| format!("cannot read {}; make it readable", git.display()))

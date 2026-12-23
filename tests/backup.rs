@@ -1134,11 +1134,13 @@ fn a_restore_without_git_stops_when_there_are_rules() {
     world.git(&world.codex, &["init", "--quiet", "skills/x"]);
     let (success, message) = pull();
     assert!(!success && message.contains("Install git"), "{message}");
-    // A new machine has no rule yet, nor a Codex home
+    // A new machine has no Codex home, but it may have global rules, and only git
+    // can tell
     fs::remove_dir_all(&world.codex).unwrap();
+    world.global_rules(".env\n");
     let (success, message) = pull();
-    assert!(success, "{message}");
-    fs::remove_dir_all(&world.codex).unwrap();
+    assert!(!success && message.contains("Install git"), "{message}");
+    assert!(!world.codex.exists());
     world.ok(PULL);
     assert!(world.read("skills/x/.env").is_some());
 }
@@ -1371,6 +1373,145 @@ fn a_new_backup_waits_for_the_push_that_is_running() {
         status.contains("last_push = never") && status.contains("other.git"),
         "{status}"
     );
+}
+
+#[test]
+fn a_restore_leaves_what_rules_are_read_from_wherever_it_is() {
+    // FR-006 a rule file was known by its name, or by a checkout with files in it.
+    for backend in BACKENDS {
+        for (kind, rules) in [
+            ("link", "skills/x/ignore.local"),
+            ("empty checkout", "rules/local"),
+            ("git folder", "skills/elsewhere/info/exclude"),
+        ] {
+            let world = World::new(backend);
+            world.put("AGENTS.md", "# Agents");
+            world.ok(PUSH);
+            let skill = world.codex.join("skills/x");
+            fs::create_dir_all(&skill).unwrap();
+            match kind {
+                "link" => {
+                    std::os::unix::fs::symlink("ignore.local", skill.join(".gitignore")).unwrap();
+                }
+                "empty checkout" => {
+                    world.git(&skill, &["init", "--quiet"]);
+                    let rules = "../../rules/local";
+                    world.git(&skill, &["config", "core.excludesFile", rules]);
+                }
+                _ => {
+                    let folder = "--separate-git-dir=../elsewhere";
+                    world.git(&skill, &["init", "--quiet", folder]);
+                }
+            }
+            world.put(rules, "private\n");
+            world.put("skills/unrelated", "not in the backup");
+            for _ in 0..2 {
+                let said = world.ok(PULL);
+                assert_eq!(
+                    world.read(rules).as_deref(),
+                    Some("private\n"),
+                    "{backend:?} {kind}\n{said}"
+                );
+                assert!(world.read("skills/unrelated").is_none());
+            }
+            // Also for what comes later
+            world.put("skills/x/private", "local");
+            world.ok(PUSH);
+            assert!(
+                !world.published().contains("skills/x/private"),
+                "{backend:?} {kind}"
+            );
+            world.ok(PULL);
+            assert_eq!(world.read("skills/x/private").as_deref(), Some("local"));
+        }
+    }
+}
+
+#[test]
+fn a_restore_that_changes_what_is_ignored_is_undone() {
+    // FR-006 the plan cannot know every way a file has to matter to git. Here, one
+    // that is missing until now makes a checkout read its rules elsewhere.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/settings", "[core]\n\texcludesFile = other\n");
+        world.put("skills/y/SKILL.md", "from the backup");
+        world.ok(PUSH);
+        fs::remove_dir_all(world.codex.join("skills")).unwrap();
+        world.put("AGENTS.md", "# Changed");
+        world.put("skills/y/SKILL.md", "local");
+        world.put("skills/mine", "local");
+        world.put("skills/x/private", "local");
+        let skill = world.codex.join("skills/x");
+        world.git(&skill, &["init", "--quiet"]);
+        world.put("rules/local", "private\n");
+        world.git(
+            &skill,
+            &["config", "core.excludesFile", "../../rules/local"],
+        );
+        world.git(&skill, &["config", "include.path", "../../settings"]);
+        world.ok(&["notify", "on"]);
+        let before = world.local_files();
+        let message = world.fails(PULL);
+        assert!(message.contains("undone"), "{backend:?} {message}");
+        assert_eq!(world.local_files(), before, "{backend:?}");
+        assert!(!world.is_restoring());
+        world.ok(PUSH);
+        assert!(!world.published().contains("skills/x/private"));
+    }
+}
+
+#[test]
+fn every_checkout_around_the_codex_home_counts() {
+    // FR-006 only the nearest one was asked.
+    for backend in BACKENDS {
+        let mut world = World::unconfigured(backend);
+        let outer = world.home.join("outer");
+        let real = outer.join("middle/codex");
+        fs::create_dir_all(&real).unwrap();
+        fs::remove_dir(&world.codex).unwrap();
+        std::os::unix::fs::symlink(&real, &world.codex).unwrap();
+        for top in [&outer, &outer.join("middle"), &real] {
+            world.git(top, &["init", "--quiet"]);
+        }
+        write(&outer.join(".gitignore"), "*.outer\n");
+        write(&outer.join("middle/.git/info/exclude"), "*.middle\n");
+        write(&real.join(".git/info/exclude"), "*.inner\n");
+        world.codex = world.home.join(".codex");
+        world.configure();
+        world.put("AGENTS.md", "# Agents");
+        for name in ["skills/x/a.outer", "skills/x/b.middle", "skills/x/c.inner"] {
+            world.put(name, "local");
+        }
+        world.ok(PUSH);
+        assert_eq!(
+            world.published(),
+            ["AGENTS.md".to_owned()].into(),
+            "{backend:?}"
+        );
+        world.ok(PULL);
+        assert_eq!(world.read("skills/x/a.outer").as_deref(), Some("local"));
+    }
+}
+
+#[test]
+fn an_exposed_file_is_reported_whatever_the_backup_says_of_it() {
+    // FR-006 a `!` that only the remote has took back the rule that is here.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.gitignore", "!.env\n");
+        world.put("skills/x/.env", "exposed");
+        world.ok(PUSH);
+        assert!(world.published().contains("skills/x/.env"));
+        fs::remove_dir_all(world.codex.join("skills")).unwrap();
+        world.put(".gitignore", ".env\n");
+        let pushed = world.ok(PUSH);
+        assert!(
+            pushed.contains("WARNING") && pushed.contains("  skills/x/.env\n"),
+            "{backend:?} {pushed}"
+        );
+    }
 }
 
 /// A small generator, so that a failure is replayed from its seed.

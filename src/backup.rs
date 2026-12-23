@@ -1,6 +1,7 @@
 use crate::command;
 use crate::exclusions::{
-    Exclusions, RULE_FILE, Rules, directories, path_from_git, read_rule_file, same_file, topmost,
+    Exclusions, Protection, RULE_FILE, Rules, directories, path_from_git, read_rule_file,
+    same_file, topmost,
 };
 use crate::fsutil::{
     atomic_write, atomic_write_through, backup_before_write, read_or_empty, temporary_name,
@@ -449,18 +450,20 @@ fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<
 struct Source<'a> {
     paths: &'a Paths,
     files: BTreeSet<PathBuf>,
+    folders: BTreeSet<PathBuf>,
     exclusions: Exclusions,
     excluded: BTreeSet<PathBuf>,
 }
 
 impl<'a> Source<'a> {
     fn read(paths: &'a Paths) -> Result<Self> {
-        let files: BTreeSet<_> = allowed_files(&paths.codex)?.into_iter().collect();
+        let (files, folders) = allowed_entries(&paths.codex)?;
         let exclusions = Exclusions::new(paths, &files)?;
         let excluded = exclusions.now(&files, &Rules::new())?;
         Ok(Self {
             paths,
             files,
+            folders,
             exclusions,
             excluded,
         })
@@ -513,7 +516,9 @@ impl<'a> Source<'a> {
                 rules.insert(directory, content);
             }
         }
-        let mut exposed = self.exclusions.now(&names, &rules)?;
+        // On their own, or a `!` there would hide what is excluded here
+        let mut exposed = self.exclusions.now(&names, &Rules::new())?;
+        exposed.extend(self.exclusions.with(&names, &rules)?);
         exposed.extend(here.intersection(&self.excluded).cloned());
         if !exposed.is_empty() {
             PushOutcome::update(self.paths, |outcome| {
@@ -602,7 +607,13 @@ fn portable_hooks(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(allowed_entries(root)?.0.into_iter().collect())
+}
+
+/// The files that a backup may hold, and the folders where one can be.
+fn allowed_entries(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let mut result = BTreeSet::new();
+    let mut folders = BTreeSet::from([PathBuf::new()]);
     for name in ["AGENTS.md", "config.toml", "hooks.json"] {
         if root
             .join(name)
@@ -641,12 +652,15 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
             });
         for entry in entries {
             let entry = entry?;
+            let path = entry.path().strip_prefix(root)?.to_path_buf();
             if entry.file_type().is_file() {
-                result.insert(entry.path().strip_prefix(root)?.to_path_buf());
+                result.insert(path);
+            } else if entry.file_type().is_dir() {
+                folders.insert(path);
             }
         }
     }
-    Ok(result.into_iter().collect())
+    Ok((result, folders))
 }
 
 /// What Codex could not start with. Only its own files, which are at the top: one
@@ -1447,6 +1461,42 @@ struct RestorePlan {
     refused_rules: Vec<PathBuf>,
     /// What git excludes, before or after
     excluded: BTreeSet<String>,
+    before: Before,
+}
+
+/// What a restore may not change.
+struct Before {
+    excluded: BTreeSet<PathBuf>,
+    protection: Protection,
+}
+
+impl Before {
+    /// Whether it is still so. The plan sees to it, and this asks git again once
+    /// the files are there, for whatever way a file has to matter that the plan
+    /// does not know.
+    fn check(&self, paths: &Paths) -> Result<()> {
+        let (files, folders) = allowed_entries(&paths.codex)?;
+        let exclusions = Exclusions::new(paths, &files)?;
+        let protection = exclusions.protection(&folders)?;
+        if let Some((place, kind)) = self
+            .protection
+            .iter()
+            .find(|(source, content)| {
+                !content.is_empty() && protection.get(*source) != Some(*content)
+            })
+            .map(|(source, _)| source)
+        {
+            bail!(
+                "it would change what git ignores on this machine ({kind} of '{}')",
+                place.display()
+            );
+        }
+        let excluded = exclusions.now(&self.excluded, &Rules::new())?;
+        if let Some(file) = self.excluded.difference(&excluded).next() {
+            bail!("git would no longer ignore {}", file.display());
+        }
+        Ok(())
+    }
 }
 
 /// Files that git excludes, by the rules here or by the restored ones, are not
@@ -1465,8 +1515,9 @@ fn plan_restore(
         bail!("backup has no allow-listed files; local data was not changed");
     }
     let source = Source::read(paths)?;
-    source.exclusions.require_git_for(&backup)?;
-    let rule_files = source.exclusions.rule_files(&source.files)?;
+    let rule_files = source
+        .exclusions
+        .rule_files(&source.files, &source.folders)?;
     let mut excluded = source.excluded.clone();
     // The rules may be half there
     if let Some(interrupted) = interrupted {
@@ -1592,6 +1643,10 @@ fn plan_restore(
             .union(&excluded_after)
             .map(|file| file.to_string_lossy().into_owned())
             .collect(),
+        before: Before {
+            protection: source.exclusions.protection(&source.folders)?,
+            excluded,
+        },
     })
 }
 
@@ -1638,9 +1693,13 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     }
     if !plan.kept_rules.is_empty() {
         println!("Left as they are, because they tell git what to ignore on this machine:");
-        for path in &plan.kept_rules {
-            println!("  {}", path.display());
-        }
+        print_list(
+            &plan
+                .kept_rules
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        );
         println!("To take one from the backup, or to be rid of it, delete it here first.");
     }
     if !plan.refused_rules.is_empty() {
@@ -1666,7 +1725,9 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     }
     // From here on, a run that is cut short is taken up by the next one
     let interrupted = state.restoring.take();
-    let temporary = temporary_files(paths, &plan.write)?;
+    let goes_on = interrupted.is_some();
+    let changed: Vec<_> = plan.write.iter().chain(&plan.delete).cloned().collect();
+    let temporary = temporary_files(paths, &changed)?;
     let restoring = Restoring {
         mode,
         temporary: temporary.values().cloned().collect(),
@@ -1682,8 +1743,10 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     if state.backup_hooks {
         remove_backup_hook(paths)?;
     }
+    let mut journal = Journal::new(paths, &temporary)?;
     for path in &plan.write {
         let target = paths.codex.join(path);
+        journal.note(path)?;
         let bytes = fs::read(snapshot.join(path))?;
         let restored = decode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
         let temporary = paths.codex.join(&temporary[path]);
@@ -1694,10 +1757,73 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     }
     for path in &plan.delete {
         let target = paths.codex.join(path);
+        journal.note(path)?;
         backup_before_write(&target, &paths.state)?;
         fs::remove_file(target)?;
     }
+    if let Err(reason) = plan.before.check(paths) {
+        journal.undo()?;
+        // An earlier run that was cut short is still not finished
+        if !goes_on {
+            finish_restore(paths, &restoring)?;
+        }
+        return Err(reason.context("the restore was undone, and nothing is changed"));
+    }
     finish_restore(paths, &restoring)
+}
+
+/// The files as they were before a restore, to put them back.
+struct Journal<'a> {
+    paths: &'a Paths,
+    temporary: &'a BTreeMap<PathBuf, String>,
+    copies: tempfile::TempDir,
+    /// In order, and whether there was a file
+    noted: Vec<(PathBuf, bool)>,
+}
+
+impl<'a> Journal<'a> {
+    fn new(paths: &'a Paths, temporary: &'a BTreeMap<PathBuf, String>) -> Result<Self> {
+        Ok(Self {
+            paths,
+            temporary,
+            copies: tempfile::tempdir()?,
+            noted: Vec::new(),
+        })
+    }
+
+    fn copy(&self, index: usize) -> PathBuf {
+        self.copies.path().join(index.to_string())
+    }
+
+    fn note(&mut self, path: &Path) -> Result<()> {
+        let file = self.paths.codex.join(path);
+        let exists = file.is_file();
+        if exists {
+            fs::copy(file, self.copy(self.noted.len()))?;
+        }
+        self.noted.push((path.to_path_buf(), exists));
+        Ok(())
+    }
+
+    fn undo(&self) -> Result<()> {
+        for (index, (path, existed)) in self.noted.iter().enumerate().rev() {
+            let file = self.paths.codex.join(path);
+            if *existed {
+                let copy = self.copy(index);
+                let temporary = self.paths.codex.join(&self.temporary[path]);
+                atomic_write_through(
+                    &file,
+                    &fs::read(&copy)?,
+                    &self.paths.state,
+                    Some(&temporary),
+                )?;
+                fs::set_permissions(&file, fs::metadata(&copy)?.permissions())?;
+            } else if file.is_file() {
+                fs::remove_file(&file)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Attach what a restore detached, and forget about it.
