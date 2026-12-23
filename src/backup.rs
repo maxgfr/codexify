@@ -1,8 +1,8 @@
 use crate::codex_config;
 use crate::command;
 use crate::exclusions::{
-    Exclusions, Protection, RULE_FILE, Rules, directories, identity, path_from_git, read_rule_file,
-    same_file, topmost,
+    Exclusions, Files, Protection, RULE_FILE, Rules, directories, identity, path_from_git,
+    read_rule_file, same_file, topmost,
 };
 use crate::fsutil::{
     atomic_write, atomic_write_through, backup_before_write, read_or_empty, temporary_name,
@@ -1580,8 +1580,9 @@ struct Before {
 impl Before {
     /// Whether it is still so. The plan sees to it, and this asks git again once
     /// the files are there, for whatever way a file has to matter that the plan
-    /// does not know.
-    fn check(&self, paths: &Paths) -> Result<()> {
+    /// does not know. `changed` are the files that were replaced or deleted: git
+    /// may exclude none of them now.
+    fn check(&self, paths: &Paths, changed: &BTreeSet<PathBuf>) -> Result<()> {
         let (files, folders) = allowed_entries(&paths.codex)?;
         let exclusions = Exclusions::new(paths, &files)?;
         let protection = exclusions.protection(&folders)?;
@@ -1601,6 +1602,13 @@ impl Before {
         let excluded = exclusions.now(&self.excluded, &Rules::new())?;
         if let Some(file) = self.excluded.difference(&excluded).next() {
             bail!("git would no longer ignore {}", file.display());
+        }
+        if let Some(file) = exclusions.now(changed, &Rules::new())?.first() {
+            bail!(
+                "git ignores {} by the rules of the backup, so it has to stay as it is; move it \
+                 out of the Codex home and run this again",
+                file.display()
+            );
         }
         Ok(())
     }
@@ -1667,9 +1675,24 @@ fn plan_restore(
             added_files.insert(directory, file.clone());
         }
     }
+    // And the other files that git will read rules from
+    let awaited = source.exclusions.awaited(&backup, &source.folders)?;
+    let mut coming = Files::new();
+    for (file, place) in &awaited {
+        let content = fs::read(snapshot.join(file))?;
+        let content = decode_portable(&content, paths.home.to_string_lossy().as_bytes());
+        coming.insert(place.clone(), content);
+    }
+    let once_there = if awaited.is_empty() {
+        None
+    } else {
+        Some(Exclusions::once(paths, &source.files, coming)?)
+    };
     let mut refused_rules = Vec::new();
     let excluded_after = loop {
-        let after = if added.is_empty() {
+        let after = if let Some(exclusions) = &once_there {
+            exclusions.with(&source.files, &added)?
+        } else if added.is_empty() {
             source.excluded.clone()
         } else {
             source.exclusions.with(&source.files, &added)?
@@ -1717,7 +1740,7 @@ fn plan_restore(
         .cloned()
         .collect();
     // Rules first, so that a restore cut short has the files they protect
-    write.sort_by_key(|file| !source.exclusions.is_rule_file(file));
+    write.sort_by_key(|file| !source.exclusions.is_rule_file(file) && !awaited.contains_key(file));
     let restored: BTreeSet<_> = here.values().flatten().collect();
     let mut delete = Vec::new();
     let mut kept_rules = BTreeSet::new();
@@ -1912,7 +1935,7 @@ fn apply(
         backup_before_write(&target, &paths.state)?;
         fs::remove_file(&target).with_context(|| format!("cannot delete {}", target.display()))?;
     }
-    plan.before.check(paths)
+    plan.before.check(paths, &journal.changed())
 }
 
 /// The files as they were before a restore, to put them back.
@@ -1951,6 +1974,20 @@ impl<'a> Journal<'a> {
         self.folders.extend(missing.map(Path::to_path_buf));
         self.noted.push((path.to_path_buf(), exists));
         Ok(())
+    }
+
+    /// The files that were there and are not the same any more.
+    fn changed(&self) -> BTreeSet<PathBuf> {
+        self.noted
+            .iter()
+            .enumerate()
+            .filter(|(index, (path, existed))| {
+                *existed
+                    && fs::read(self.paths.codex.join(path)).ok()
+                        != fs::read(self.copy(*index)).ok()
+            })
+            .map(|(_, (path, _))| path.clone())
+            .collect()
     }
 
     /// As much as can be, whatever goes wrong with one file.

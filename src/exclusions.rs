@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 
@@ -42,8 +42,16 @@ const NO_GIT: &str = "git was not found in PATH; without it Codexify cannot tell
 /// The content of the `.gitignore` of each directory that has one.
 pub(crate) type Rules = BTreeMap<PathBuf, Vec<u8>>;
 
+/// The content of files, by where they are.
+pub(crate) type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+/// How many links to follow for a file that is not there.
+const LINKS: u8 = 8;
+
 pub(crate) struct Exclusions {
     paths: Paths,
+    /// Files that a restore is about to add, by where they will be
+    coming: Files,
     scratch: Scratch,
     /// The Codex home on its own, then the checkouts that hold it
     around: Vec<Rc<Repository>>,
@@ -88,6 +96,12 @@ pub(crate) type Protection = BTreeMap<(PathBuf, &'static str), Vec<u8>>;
 impl Exclusions {
     /// `local` are the allow-listed files of the Codex home.
     pub(crate) fn new(paths: &Paths, local: &BTreeSet<PathBuf>) -> Result<Self> {
+        Self::once(paths, local, Files::new())
+    }
+
+    /// The same once `coming` are there: see `awaited`. Only `with` knows of them,
+    /// as `now` also asks git where the files are.
+    pub(crate) fn once(paths: &Paths, local: &BTreeSet<PathBuf>, coming: Files) -> Result<Self> {
         let ignores_case = ignores_case(&paths.codex, local.first());
         let home = match fs::canonicalize(&paths.codex) {
             Ok(home) => home,
@@ -98,7 +112,7 @@ impl Exclusions {
         let scratch = Scratch::new(program.clone())?;
         // As if it were a repository, a relative `core.excludesFile` included
         let git = scratch.git(scratch.directory.path());
-        let configuration = Configuration::read(&git, &paths.codex, paths)?;
+        let configuration = Configuration::read(&git, &paths.codex, paths, &coming)?;
         let own = Repository {
             // What the user's template for new repositories puts there
             exclude: read_rule_file(&scratch.git_directory().join("info/exclude"))?
@@ -110,6 +124,7 @@ impl Exclusions {
         };
         let mut result = Self {
             paths: paths.clone(),
+            coming,
             scratch,
             around: vec![Rc::new(own)],
             below: RefCell::default(),
@@ -124,7 +139,7 @@ impl Exclusions {
     }
 
     fn add_enclosing(&mut self, program: &Path, top: &Path, prefix: &Path) -> Result<()> {
-        let mut repository = Repository::load(program, &self.paths, top)?;
+        let mut repository = Repository::load(program, &self.paths, top, &self.coming)?;
         repository.prefix = prefix.to_path_buf();
         let mut linked = Vec::new();
         for directory in prefix.ancestors().skip(1) {
@@ -207,7 +222,7 @@ impl Exclusions {
         let (mut rules, mut linked) = (Rules::new(), Rules::new());
         for directory in directories {
             let path = self.paths.codex.join(directory).join(RULE_FILE);
-            if let Some(content) = read_rule_file(&path)? {
+            if let Some(content) = read_or_coming(&path, &self.coming)? {
                 let kind = if path.is_symlink() {
                     &mut linked
                 } else {
@@ -230,7 +245,8 @@ impl Exclusions {
                 let top = self.paths.codex.join(directory);
                 let repository = if git_directory(&top)?.is_some() {
                     let program = &self.scratch.program;
-                    let mut repository = Repository::load(program, &self.paths, &top)?;
+                    let mut repository =
+                        Repository::load(program, &self.paths, &top, &self.coming)?;
                     repository.below.clone_from(directory);
                     Some(Rc::new(repository))
                 } else {
@@ -279,6 +295,34 @@ impl Exclusions {
                             .is_ok_and(|file| file.ancestors().any(|part| sources.contains(part)))
             })
             .cloned()
+            .collect())
+    }
+
+    /// Those of `files` that are not here yet, but that a link or a configuration
+    /// names: git reads its rules from them as soon as they are there.
+    pub(crate) fn awaited(
+        &self,
+        files: &BTreeSet<PathBuf>,
+        directories: &BTreeSet<PathBuf>,
+    ) -> Result<BTreeMap<PathBuf, PathBuf>> {
+        let Ok(home) = fs::canonicalize(&self.paths.codex) else {
+            return Ok(BTreeMap::new());
+        };
+        let links = directories
+            .iter()
+            .map(|directory| home.join(directory).join(RULE_FILE))
+            .filter(|file| file.is_symlink());
+        Ok(self
+            .repositories_in(directories)?
+            .iter()
+            .flat_map(|repository| repository.sources.iter().cloned())
+            .chain(links)
+            .filter(|source| !source.exists())
+            .filter_map(|source| {
+                let place = destination(&source, LINKS);
+                let name = place.strip_prefix(&home).ok()?.to_path_buf();
+                files.contains(&name).then_some((name, place))
+            })
             .collect())
     }
 
@@ -366,7 +410,7 @@ impl Repository {
             })
     }
 
-    fn load(program: &Path, paths: &Paths, top: &Path) -> Result<Self> {
+    fn load(program: &Path, paths: &Paths, top: &Path, coming: &Files) -> Result<Self> {
         let git = Git::new(program.to_path_buf(), top.to_path_buf(), false).environment(
             // This checkout and no other one
             "GIT_CEILING_DIRECTORIES",
@@ -380,8 +424,8 @@ impl Repository {
             // that is elsewhere
             let mut folders: Vec<_> = git_directory(top)?.into_iter().collect();
             folders.extend(exclude.ancestors().nth(2).map(Path::to_path_buf));
-            let mut configuration = Configuration::read(&git, top, paths)?;
-            let content = read_rule_file(&exclude)?.unwrap_or_default();
+            let mut configuration = Configuration::read(&git, top, paths, coming)?;
+            let content = read_or_coming(&exclude, coming)?.unwrap_or_default();
             configuration.sources.push(exclude);
             configuration.sources.extend(folders);
             Ok(Self {
@@ -745,6 +789,36 @@ pub(crate) fn read_rule_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// The same for a file that may be among those a restore is about to add.
+fn read_or_coming(path: &Path, coming: &Files) -> Result<Option<Vec<u8>>> {
+    let here = read_rule_file(path)?;
+    if here.is_some() || coming.is_empty() {
+        return Ok(here);
+    }
+    Ok(coming.get(&destination(path, LINKS)).cloned())
+}
+
+/// Where `path` leads, although the end of it may not be there yet.
+fn destination(path: &Path, links: u8) -> PathBuf {
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            result.pop();
+            continue;
+        }
+        result.push(part);
+        if let Ok(real) = fs::canonicalize(&result) {
+            result = real;
+        } else if links > 0
+            && let Ok(target) = fs::read_link(&result)
+        {
+            result.pop();
+            result = destination(&result.join(target), links - 1);
+        }
+    }
+    result
+}
+
 /// Every directory that holds one of `names`, the root (an empty path) included.
 pub(crate) fn directories(names: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     names
@@ -858,7 +932,7 @@ struct Configuration {
 impl Configuration {
     /// A relative name in it starts at `top`. All in one call where possible, as
     /// there may be many checkouts, and an automatic push has a few seconds.
-    fn read(git: &Git, top: &Path, paths: &Paths) -> Result<Self> {
+    fn read(git: &Git, top: &Path, paths: &Paths, coming: &Files) -> Result<Self> {
         let listed = git
             .bytes(&["config", "--list", "--show-origin", "-z"])
             .context(
@@ -912,7 +986,10 @@ impl Configuration {
                     .join("git/ignore"),
             ),
         };
-        let content = excludes_file.as_deref().map(read_rule_file).transpose()?;
+        let content = excludes_file
+            .as_deref()
+            .map(|file| read_or_coming(file, coming))
+            .transpose()?;
         sources.extend(excludes_file);
         Ok(Self {
             excludes_file: content.flatten().unwrap_or_default(),

@@ -1845,6 +1845,60 @@ fn a_file_and_a_folder_that_meet_change_nothing() {
     }
 }
 
+#[test]
+fn a_restored_file_protects_as_soon_as_git_reads_it() {
+    // FR-006 a configuration, or a link, can name a file that only the backup has.
+    // The plan did not know its rules, and the last check disregarded them.
+    for backend in BACKENDS {
+        for kind in ["excludes file", "link", "include"] {
+            let world = World::new(backend);
+            world.put("AGENTS.md", "# Agents");
+            world.put("rules/local", "private*\n");
+            let settings = "[core]\n\texcludesFile = ../../rules/local\n";
+            world.put("skills/settings", settings);
+            world.ok(PUSH);
+            world.publish_as_before("skills/x/private", "from the backup");
+            for name in ["rules/local", "skills/settings"] {
+                fs::remove_file(world.codex.join(name)).unwrap();
+            }
+            let skill = world.codex.join("skills/x");
+            world.put("skills/x/private", "local");
+            world.put("skills/x/private-too", "local");
+            world.put("skills/mine", "local");
+            let rules = "../../rules/local";
+            if kind == "link" {
+                std::os::unix::fs::symlink(rules, skill.join(".gitignore")).unwrap();
+            } else {
+                world.git(&skill, &["init", "--quiet"]);
+                let setting = match kind {
+                    "include" => ["config", "include.path", "../../settings"],
+                    _ => ["config", "core.excludesFile", rules],
+                };
+                world.git(&skill, &setting);
+            }
+            let before = world.local_files();
+            if kind == "include" {
+                // Nothing names it before the restore, so only the check can tell
+                let message = world.fails(PULL);
+                assert!(message.contains("undone"), "{backend:?} {message}");
+                assert_eq!(world.local_files(), before, "{backend:?}");
+                assert!(!world.is_restoring());
+                continue;
+            }
+            let said = world.ok(PULL);
+            for name in ["skills/x/private", "skills/x/private-too"] {
+                assert_eq!(
+                    world.read(name).as_deref(),
+                    Some("local"),
+                    "{backend:?} {kind} {name}\n{said}"
+                );
+            }
+            assert_eq!(world.read("rules/local").as_deref(), Some("private*\n"));
+            assert!(world.read("skills/mine").is_none());
+        }
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 
@@ -2321,6 +2375,13 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
                     interrupted.clear();
                     let still = world.excluded_by_git(excluded.iter());
                     assert_eq!(still, excluded, "{context}: no longer ignored\n{said}");
+                    for name in world.excluded_by_git(before.keys()) {
+                        assert_eq!(
+                            after.get(&name),
+                            before.get(&name),
+                            "{context}: {name} is ignored now\n{said}"
+                        );
+                    }
                     assert!(!world.is_restoring(), "{context}");
                 }
             }
