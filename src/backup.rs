@@ -721,6 +721,7 @@ struct Assignments {
     variable: Regex,
     reference: Regex,
     mark: Regex,
+    bound: Regex,
     placeholder: Placeholder,
 }
 
@@ -742,11 +743,14 @@ impl Assignments {
             reference: Regex::new(concat!(
                 r"^\$|\$[({]|\$[A-Z_]{3}|\{\{|%[({]|<[^>]*>|^[a-z][a-z0-9+.-]*:|^[@#/.~*^\[(]|",
                 r"^[\w./-]*[./][\w./-]*#|^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$|",
-                r"\[[^\]]*\]|\([^)]*\)|\\[dswb]|\{[0-9,]+\}|",
-                // "!form.password.value"
-                r"^!+[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$",
+                r"\[[^\]]*\]|\([^)]*\)|\\[dswb]|\{[0-9,]+\}",
             ))?,
             mark: Regex::new(r"[0-9]|[A-Za-z][!^~]+[A-Za-z]|^[!&]")?,
+            // `:has-password="!form.password.value"` in a template. The value alone
+            // could be a password, so it takes the mark of an expression before it.
+            bound: Regex::new(
+                r#"(?:^|\s)(?:[:@]|v-)[\w:.@-]*=(?:"!+[A-Za-z_$][\w$.?]*"|'!+[A-Za-z_$][\w$.?]*')"#,
+            )?,
             placeholder: Placeholder::new()?,
         })
     }
@@ -757,7 +761,7 @@ impl Assignments {
             .any(|parts| !parts[2].is_empty() || !self.placeholder.is_match(&parts[1]))
             || self
                 .quoted
-                .captures_iter(line)
+                .captures_iter(&self.bound.replace_all(line, " "))
                 .chain(self.variable.captures_iter(line))
                 .filter_map(|parts| parts.iter().skip(1).flatten().next())
                 .map(|value| value.as_str())
@@ -2109,6 +2113,7 @@ mod tests {
             concat!(r#"PASSWORD="correct-horse"#, r#"-battery-example""#),
             concat!("password: correct-horse", "-battery-example"),
             concat!(r#"password = "!Synth3tic"#, r#".passw0rd""#),
+            concat!(r#"PASSWORD="!correct"#, r#".horse.battery""#),
             concat!(r#"password = "example-horse"#, r#"-battery-staple""#),
             concat!(r#"password = "change-me-horse"#, r#"-battery""#),
             concat!(r#"token = "insert-coin-and"#, r#"-play-here""#),
@@ -2127,7 +2132,8 @@ mod tests {
             r#"secret = "INSERT_THE_SECRET_HERE""#,
             r#"token = "example-api-token-value""#,
             r#"token = "PASTE_YOUR_SLACK_BOT_TOKEN_HERE""#,
-            r#"has-password="!form.password.value""#,
+            r#"<input :has-password="!form.password.value">"#,
+            r#"<input v-bind:token='!state.currentToken'>"#,
             r#"password = "<a password of 16 characters>""#,
             r#"password = "<your-password-1234>""#,
             r#"password = "${DB_PASSWORD_2:-unset}""#,
