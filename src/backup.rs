@@ -19,7 +19,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const BACKUP_HOOK_STATUS: &str = "Codexify config backup";
@@ -232,6 +233,19 @@ fn backup_lock(paths: &Paths) -> Result<BackupLock> {
     Ok(BackupLock { _file: file })
 }
 
+/// The lock, as soon as the operation that holds it is over.
+fn backup_lock_within(paths: &Paths, limit: Duration) -> Result<BackupLock> {
+    let start = Instant::now();
+    loop {
+        match backup_lock(paths) {
+            Err(_) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl BackupConfig {
     pub fn load(paths: &Paths) -> Result<Self> {
         let raw = read_or_empty(&paths.backup_config())?;
@@ -259,6 +273,9 @@ pub fn init(paths: &Paths, backend: &str, target: &str, additive: bool) -> Resul
     if target.trim().is_empty() {
         bail!("backup target cannot be empty");
     }
+    // After a push that is about to finish, which would report its success, or a
+    // restore, for the new target
+    let _lock = backup_lock_within(paths, Duration::from_secs(15))?;
     let target = if backend == Backend::Gist && target == "new" {
         create_secret_gist()?
     } else {
@@ -372,9 +389,13 @@ pub fn push(paths: &Paths, quiet: bool, timeout_seconds: Option<u64>) -> Result<
     if let Some(seconds) = timeout_seconds {
         arm_timeout(paths, seconds)?;
     }
-    let config = BackupConfig::load(paths)?;
+    // The lock first, as `init` may be changing the target
+    BackupConfig::load(paths)?;
     let _lock = backup_lock(paths)?;
+    let config = BackupConfig::load(paths)?;
     let result = push_snapshot(paths, &config, timeout_seconds.is_some());
+    // Or the watchdog could still report this push for the next target
+    *FINISHED.lock().unwrap_or_else(PoisonError::into_inner) = true;
     PushOutcome::record(paths, result.as_ref().err().map(ToString::to_string));
     if !quiet {
         PushOutcome::load(paths).print_ignored(&config.target);
@@ -508,8 +529,9 @@ impl<'a> Source<'a> {
 }
 
 pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
-    let mut config = BackupConfig::load(paths)?;
+    BackupConfig::load(paths)?;
     let _lock = backup_lock(paths)?;
+    let mut config = BackupConfig::load(paths)?;
     let interrupted = ManagedState::load(paths)?.restoring;
     if let Some(interrupted) = &interrupted {
         config.mode = interrupted.mode.clone();
@@ -1861,6 +1883,9 @@ fn hex_decode(input: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+/// Whether the push of this process is over, and only its report is left.
+static FINISHED: Mutex<bool> = Mutex::new(false);
+
 fn arm_timeout(paths: &Paths, seconds: u64) -> Result<()> {
     if seconds == 0 {
         bail!("backup timeout must be at least one second");
@@ -1878,6 +1903,11 @@ fn arm_timeout(paths: &Paths, seconds: u64) -> Result<()> {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(seconds));
             let reason = format!("timed out after {seconds} seconds");
+            // Held until the end, which the push then waits for
+            let finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+            if *finished {
+                return;
+            }
             PushOutcome::record(&paths, Some(reason));
             unsafe {
                 libc::kill(0, libc::SIGKILL);

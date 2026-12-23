@@ -1333,6 +1333,46 @@ fn a_skill_may_hold_a_configuration_that_codex_would_not_read() {
     }
 }
 
+#[test]
+fn a_new_backup_waits_for_the_push_that_is_running() {
+    // FR-006 the success of that one was reported for the new target.
+    let world = World::new(Backend::Repo);
+    let (started, go) = (world.home.join("started"), world.home.join("go"));
+    let hook = world.remote().join("hooks/pre-receive");
+    let body = format!(
+        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+        started.display(),
+        go.display()
+    );
+    write(&hook, &body);
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    world.put("AGENTS.md", "# Agents");
+    let mut push = world.command(PUSH).spawn().unwrap();
+    let start = Instant::now();
+    while !started.exists() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let other = world.temp.path().join("other.git");
+    world.git(
+        world.temp.path(),
+        &["init", "--quiet", "--bare", text(&other)],
+    );
+    let mut init = world
+        .command(&["backup", "init", "repo", text(&other)])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    fs::write(&go, "").unwrap();
+    assert!(push.wait().unwrap().success());
+    assert!(init.wait().unwrap().success());
+    let status = world.ok(&["backup", "status"]);
+    assert!(
+        status.contains("last_push = never") && status.contains("other.git"),
+        "{status}"
+    );
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 
