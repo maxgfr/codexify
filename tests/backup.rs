@@ -1668,6 +1668,43 @@ fn a_file_named_as_a_secret_is_not_published_unless_a_rule_says_so() {
     }
 }
 
+#[test]
+fn a_checkout_that_was_a_submodule_of_the_backup_does_not_stop_a_push() {
+    // FR-006 0.4.0 recorded a checkout as a submodule. Once the history had files
+    // below it as well, git was asked about an empty name, by every push.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        match backend {
+            Backend::Repo => {
+                world.edit_remote(|codex| {
+                    let skill = codex.join("skills/x");
+                    write(&skill.join("a"), "text");
+                    world.git(&skill, &["init", "--quiet"]);
+                    world.git(&skill, &["add", "a"]);
+                    let args = ["-c", "commit.gpgSign=false", "commit", "-qm", "skill"];
+                    world.git(&skill, &args);
+                });
+                let entry = world.git(&world.remote(), &["ls-tree", "HEAD", "codex/skills/x"]);
+                assert!(entry.starts_with("160000 commit"), "{entry}");
+            }
+            Backend::Gist => world.publish_as_before("skills/x", "text"),
+        }
+        let skill = world.codex.join("skills/x");
+        world.put("skills/x/a", "text");
+        world.put("skills/x/b", "text");
+        world.git(&skill, &["init", "--quiet"]);
+        world.ok(PUSH);
+        assert!(world.published().contains("skills/x/b"));
+        write(&skill.join(".git/info/exclude"), "b\n");
+        fs::remove_file(skill.join("b")).unwrap();
+        let pushed = world.ok(PUSH);
+        assert!(pushed.contains("  skills/x/b\n"), "{backend:?} {pushed}");
+        assert!(!world.published().contains("skills/x/b"));
+        world.ok(PUSH);
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 

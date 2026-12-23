@@ -397,13 +397,14 @@ impl Repository {
         Ok(repository)
     }
 
-    /// Where `names` are in this repository, for those it holds.
+    /// Where `names` are in this repository, for those it holds. It does not hold
+    /// its own folder, which a history names where it was a submodule.
     fn places(&self, names: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, PathBuf> {
         names
             .iter()
             .filter_map(|name| {
                 let below = name.strip_prefix(&self.below).ok()?;
-                Some((self.prefix.join(below), name.clone()))
+                (below != Path::new("")).then(|| (self.prefix.join(below), name.clone()))
             })
             .collect()
     }
