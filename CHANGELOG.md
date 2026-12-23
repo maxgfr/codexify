@@ -1,3 +1,33 @@
+## [0.5.2](https://github.com/maxgfr/codexify/compare/v0.5.1...v0.5.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **backup:** ask each checkout itself, and leave its rules alone ([24cc1b0](https://github.com/maxgfr/codexify/commit/24cc1b02b0045d240a8d9d67948034c94ff9fc60))
+* **backup:** ask git once for all that it excludes ([bf2082f](https://github.com/maxgfr/codexify/commit/bf2082f70dc895256bc82e547301e871a0e65ba0))
+* **backup:** check only the files that Codex reads itself ([ec52de4](https://github.com/maxgfr/codexify/commit/ec52de4cbb9046c91904c4647a80af1a129c67f6))
+* **backup:** finish a restore that was interrupted ([0f051f6](https://github.com/maxgfr/codexify/commit/0f051f6b648db31d1196d0ffcf89e02999c038cc))
+* **backup:** finish an interrupted restore the way it began ([3dc1673](https://github.com/maxgfr/codexify/commit/3dc1673b40c5b5496f3e77b3ac4e995e6918eee4))
+* **backup:** keep apart the names that look alike ([5037576](https://github.com/maxgfr/codexify/commit/503757602e28aa6c5695f55d521be6a4949c2994))
+* **backup:** keep the rules that protect what a restore leaves ([9fd9582](https://github.com/maxgfr/codexify/commit/9fd9582a57c8de16a47488b44587e7fa3506f3a7))
+* **backup:** leave everything that git reads its rules from ([eef48d4](https://github.com/maxgfr/codexify/commit/eef48d41dae5d54172a478e5d1dcc829c79690a7))
+* **backup:** let a new configuration wait for the push that is running ([d0e9ca5](https://github.com/maxgfr/codexify/commit/d0e9ca58cea386a715422a8ad1b1387f84ff91ed))
+* **backup:** look for exposed files in every version of a gist ([5a81225](https://github.com/maxgfr/codexify/commit/5a81225864c8653626746ca483810649ae343a3a))
+* **backup:** lose no file where two names are one ([2e6f536](https://github.com/maxgfr/codexify/commit/2e6f536ad98d82206a3f310ca39d6bbb0397f651))
+* **backup:** plan a restore with the rules as they will be ([5772155](https://github.com/maxgfr/codexify/commit/577215558738849eff15d9d227bd34999dc05ecf))
+* **backup:** push again after a checkout was a submodule ([58b717c](https://github.com/maxgfr/codexify/commit/58b717cb243e9ab2558db75d50d5280fe8ab0137))
+* **backup:** push only what was checked, and all of it ([8a82484](https://github.com/maxgfr/codexify/commit/8a824846098c9abf878c9d0b4c48e4042c91d698))
+* **backup:** refuse a backup whose names meet, or whose hooks cannot be attached ([bc8a113](https://github.com/maxgfr/codexify/commit/bc8a11307bb55bc4e378ed7e58ec7348bc714152))
+* **backup:** refuse a file named as a secret that no rule mentions ([7b66efb](https://github.com/maxgfr/codexify/commit/7b66efbb4254838879e2c5a5adfe8ed107512273))
+* **backup:** report no success that did not happen ([f5039d3](https://github.com/maxgfr/codexify/commit/f5039d3549f7383e77d09307d3fd69c3f28d5f2a))
+* **backup:** take only a full name as a word about a secret ([0976a19](https://github.com/maxgfr/codexify/commit/0976a193e7e7351e41f46df2aafcb1003b09d1f4))
+* **backup:** take only a whole value for a placeholder ([5b8e145](https://github.com/maxgfr/codexify/commit/5b8e14538061e718cae0b39f29d0769fe1419b85))
+* **backup:** tell a literal password from a placeholder ([084914d](https://github.com/maxgfr/codexify/commit/084914d2137c52694f50770fdfb11cdc1f5cb032))
+* **backup:** tell a password from an expression by what is around it ([1525942](https://github.com/maxgfr/codexify/commit/15259429ad463ac7f29f377a4a3825d364df4170))
+* **backup:** undo a restore that stops on any error ([bdcfa66](https://github.com/maxgfr/codexify/commit/bdcfa6618c56cef220194bcee033e8ca5d6a7cb5))
+* **docs:** warn about a restore with a version before 0.5.1 ([15b5d9e](https://github.com/maxgfr/codexify/commit/15b5d9ea333479f21a6077422da40c933b5d41d7))
+* keep the line of a configuration out of its parse error ([d17efb6](https://github.com/maxgfr/codexify/commit/d17efb6c83cb1280d3de55a569d36f22fc3ceb18))
+
 ## [0.5.1](https://github.com/maxgfr/codexify/compare/v0.5.0...v0.5.1) (2026-12-22)
 
 
