@@ -171,6 +171,16 @@ impl PushOutcome {
     }
 }
 
+/// Ten names for a message.
+fn some_of(names: &[String]) -> String {
+    let more = names.len().saturating_sub(10);
+    let mut result = names[..names.len() - more].join(", ");
+    if more > 0 {
+        result.push_str(&format!(" and {more} more"));
+    }
+    result
+}
+
 fn print_list<'a>(files: impl IntoIterator<Item = &'a String>) {
     let mut files = files.into_iter();
     for file in files.by_ref().take(10) {
@@ -428,6 +438,23 @@ fn push_snapshot(paths: &Paths, config: &BackupConfig, bounded: bool) -> Result<
              not changed. 'codexify backup status' names them"
         );
     }
+    let secrets = source.unmentioned_secrets()?;
+    if !secrets.is_empty() {
+        for file in &secrets {
+            eprintln!("{}: a name for secrets", file.display());
+        }
+        bail!(
+            "backup blocked because no ignore rule mentions files that usually hold secrets: {}. \
+             Add them to a .gitignore to keep them on this machine, or take each one back by its \
+             name there, such as '!.env', to publish it",
+            some_of(
+                &secrets
+                    .iter()
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
     let findings = scan_secrets(&snapshot)?;
     if !findings.is_empty() {
         for finding in findings {
@@ -467,6 +494,26 @@ impl<'a> Source<'a> {
             exclusions,
             excluded,
         })
+    }
+
+    /// The files to publish whose name says that they hold secrets. An ignore rule
+    /// keeps them here, but nothing tells whether one is missing, so the user has to
+    /// say it.
+    fn unmentioned_secrets(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut names = BTreeSet::new();
+        for file in self.files.difference(&self.excluded) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            if is_name_for_secrets(&name) && !is_public_pem(&fs::read(self.paths.codex.join(file))?)
+            {
+                names.insert(file.clone());
+            }
+        }
+        if !names.is_empty() {
+            for file in self.exclusions.named_back(&names)? {
+                names.remove(&file);
+            }
+        }
+        Ok(names)
     }
 
     /// Copy what gets published, in its portable form.
@@ -686,6 +733,43 @@ fn check_codex_file(path: &Path, bytes: &[u8]) -> Result<()> {
         bail!("hooks.json is not valid, so nothing was changed");
     }
     Ok(())
+}
+
+/// Whether a file with this name holds secrets by convention. The scan reads the
+/// content, and a password alone on a line has no shape.
+fn is_name_for_secrets(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let is_model = || {
+        name.split('.')
+            .any(|part| matches!(part, "example" | "sample" | "template"))
+    };
+    let is_environment = name.starts_with(".env.") || name.ends_with(".env") || name == ".envrc";
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    is_environment && !is_model()
+        || matches!(
+            extension,
+            Some("pem" | "key" | "p12" | "pfx" | "ppk" | "jks" | "keystore" | "kdbx")
+        )
+        || matches!(
+            &*name,
+            "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ecdsa_sk"
+                | "id_ed25519"
+                | "id_ed25519_sk"
+                | ".netrc"
+                | "_netrc"
+                | ".pgpass"
+                | ".htpasswd"
+                | ".git-credentials"
+        )
+}
+
+/// A certificate or a public key, which has the extensions of a private one.
+fn is_public_pem(content: &[u8]) -> bool {
+    let content = String::from_utf8_lossy(content);
+    content.trim_start().starts_with("-----BEGIN ") && !content.contains("PRIVATE KEY")
 }
 
 #[derive(Clone, Debug)]
@@ -974,22 +1058,16 @@ fn push_repo(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
     }
     let unfaithful = unfaithful_in_index(&git, snapshot)?;
     if !unfaithful.is_empty() {
-        let more = unfaithful.len().saturating_sub(10);
         bail!(
             "git did not take {} as in this configuration, so the backup would not be complete and \
-             nothing was pushed: {}{}. An ignore rule about a folder named 'codex' is the usual \
+             nothing was pushed: {}. An ignore rule about a folder named 'codex' is the usual \
              cause: anchor it to its own repository, or un-ignore these files",
             if unfaithful.len() == 1 {
                 "a file"
             } else {
                 "some files"
             },
-            unfaithful[..unfaithful.len() - more].join(", "),
-            if more > 0 {
-                format!(" and {more} more")
-            } else {
-                String::new()
-            }
+            some_of(&unfaithful)
         );
     }
     if !git.succeeds(&["diff", "--cached", "--quiet"])? {

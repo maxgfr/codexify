@@ -481,14 +481,14 @@ fn an_ignore_file_counts_whatever_the_case_of_its_name() {
             return;
         }
         world.put("AGENTS.md", "# Agents");
-        world.put("skills/x/.env", "first");
+        world.put("skills/x/.local", "first");
         world.ok(PUSH);
-        world.put("skills/x/.GITIGNORE", ".env\n");
-        world.put("skills/x/.env", "second");
+        world.put("skills/x/.GITIGNORE", ".local\n");
+        world.put("skills/x/.local", "second");
         let pushed = world.ok(PUSH);
         assert!(pushed.contains("WARNING"), "{pushed}");
         assert!(
-            !world.published().contains("skills/x/.env"),
+            !world.published().contains("skills/x/.local"),
             "{backend:?} {:?}",
             world.published()
         );
@@ -498,8 +498,8 @@ fn an_ignore_file_counts_whatever_the_case_of_its_name() {
         }
         // And a restore neither replaces the rules nor the file
         world.ok(PULL);
-        assert_eq!(world.read("skills/x/.env").unwrap(), "second");
-        assert_eq!(world.read("skills/x/.gitignore").unwrap(), ".env\n");
+        assert_eq!(world.read("skills/x/.local").unwrap(), "second");
+        assert_eq!(world.read("skills/x/.gitignore").unwrap(), ".local\n");
     }
 }
 
@@ -642,10 +642,10 @@ fn a_refused_push_leaves_nothing_for_the_next_one_to_publish() {
     write(&hook, "#!/bin/sh\nexit 1\n");
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     world.put("AGENTS.md", "# Agents");
-    world.put("skills/x/.env", "too early");
+    world.put("skills/x/.local", "too early");
     world.fails(PUSH);
     fs::remove_file(&hook).unwrap();
-    world.put("skills/x/.gitignore", ".env\n");
+    world.put("skills/x/.gitignore", ".local\n");
     let pushed = world.ok(PUSH);
     assert!(!pushed.contains("WARNING"), "{pushed}");
     assert_eq!(
@@ -658,12 +658,12 @@ fn a_refused_push_leaves_nothing_for_the_next_one_to_publish() {
     // The same once the repository has a history
     write(&hook, "#!/bin/sh\nexit 1\n");
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    world.put("skills/y/.env", "too early");
+    world.put("skills/y/.local", "too early");
     world.fails(PUSH);
     fs::remove_file(&hook).unwrap();
-    world.put("skills/y/.gitignore", ".env\n");
+    world.put("skills/y/.gitignore", ".local\n");
     world.ok(PUSH);
-    assert!(!world.ever_published().contains("skills/y/.env"));
+    assert!(!world.ever_published().contains("skills/y/.local"));
 }
 
 #[test]
@@ -1161,11 +1161,11 @@ fn an_exposed_file_is_reported_when_its_skill_has_nothing_else() {
     for backend in BACKENDS {
         let world = World::new(backend);
         world.put("AGENTS.md", "# Agents");
-        world.put("skills/x/.env", "exposed");
+        world.put("skills/x/.local", "exposed");
         world.ok(PUSH);
-        fs::remove_file(world.codex.join("skills/x/.env")).unwrap();
+        fs::remove_file(world.codex.join("skills/x/.local")).unwrap();
         world.git(&world.codex.join("skills/x"), &["init", "--quiet"]);
-        world.put("skills/x/.git/info/exclude", ".env\n");
+        world.put("skills/x/.git/info/exclude", ".local\n");
         for said in [
             world.ok(PUSH),
             world.ok(&["backup", "status"]),
@@ -1303,15 +1303,15 @@ fn an_exposed_file_is_reported_when_its_rule_comes_late() {
     for backend in BACKENDS {
         let world = World::new(backend);
         world.put("AGENTS.md", "# Agents");
-        world.put("skills/x/.env", "exposed");
+        world.put("skills/x/.local", "exposed");
         world.ok(PUSH);
         fs::remove_dir_all(world.codex.join("skills")).unwrap();
         world.ok(PUSH);
         world.ok(PUSH);
-        world.global_rules(".env\n");
+        world.global_rules(".local\n");
         let pushed = world.ok(PUSH);
         assert!(
-            pushed.contains("WARNING") && pushed.contains("  skills/x/.env\n"),
+            pushed.contains("WARNING") && pushed.contains("  skills/x/.local\n"),
             "{backend:?} {pushed}"
         );
     }
@@ -1619,6 +1619,55 @@ fn names_that_meet_on_the_way_are_not_lost() {
     }
 }
 
+#[test]
+fn a_file_named_as_a_secret_is_not_published_unless_a_rule_says_so() {
+    // FR-006 a rule that was forgotten, or that is missed, is no permission.
+    let secrets = [
+        "skills/x/.env",
+        "skills/x/.env.production",
+        "skills/x/prod.env",
+        "skills/x/server.key",
+        "skills/x/server.PEM",
+        "hooks/id_ed25519",
+    ];
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/.env.example", "PIN=");
+        world.put("skills/x/environment.md", "text");
+        world.put("skills/x/.env.d/notes", "text");
+        let certificate = "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n";
+        world.put("skills/x/roots.pem", certificate);
+        world.ok(PUSH);
+        let public = world.published();
+        assert_eq!(public.len(), 5, "{public:?}");
+        for name in secrets {
+            world.put(name, "1234");
+            let message = world.fails(PUSH);
+            assert!(message.contains(name), "{backend:?} {message}");
+            let status = world.ok(&["backup", "status"]);
+            assert!(
+                status.contains(name) && status.contains("'!.env'"),
+                "{status}"
+            );
+            assert_eq!(world.published(), public, "{backend:?}");
+            // A rule that takes everything back does not know about it
+            world.put("skills/.gitignore", "!*\n!x/**\n");
+            world.fails(PUSH);
+            fs::remove_file(world.codex.join("skills/.gitignore")).unwrap();
+            fs::remove_file(world.codex.join(name)).unwrap();
+        }
+        world.put("skills/x/.env", "1234");
+        world.put("skills/x/.gitignore", "!.env\n");
+        world.ok(PUSH);
+        assert!(world.published().contains("skills/x/.env"));
+        // An older backup that has one is restored
+        world.publish_as_before("skills/y/.env", "from the backup");
+        world.ok(PULL);
+        assert!(world.read("skills/y/.env").is_some());
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 
@@ -1823,7 +1872,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
     }
     // Git disregards it
     let link = world.home.join("linked-rules");
-    write(&link, "!.env\n!*.log\n");
+    write(&link, "!.local\n!*.log\n");
     fs::create_dir_all(world.codex.join("skills/linked")).unwrap();
     std::os::unix::fs::symlink(&link, world.codex.join("skills/linked/.gitignore")).unwrap();
     let hook = world.remote().join("hooks/pre-receive");
@@ -1839,7 +1888,7 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
     ];
     let leaves = [
         "file",
-        ".env",
+        ".local",
         "x.log",
         "keep.log",
         "data/one",
@@ -1849,14 +1898,14 @@ fn live(seed: u64, steps: usize) -> (usize, usize) {
         ".codexify-tmp-mine",
     ];
     let rules = [
-        ".env\n",
+        ".local\n",
         "*.log\n",
         "*.log\n!keep.log\n",
         "data/\n",
-        "/skills/a/.env\n",
-        "sub/.env\n",
+        "/skills/a/.local\n",
+        "sub/.local\n",
         "*\n!SKILL.md\n!.gitignore\n",
-        "!.env\n",
+        "!.local\n",
         "é*\n",
         "*.log\n!KEEP.LOG\n",
         "/linked/skills/b/\n",

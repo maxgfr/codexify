@@ -1684,7 +1684,7 @@ fn an_ignored_file_published_before_is_removed_and_reported() {
     let sandbox = Sandbox::new();
     let (remote, git_config) = repo_backup(&sandbox, IDENTITY);
     let skill = skill_with_ignored_files(&sandbox);
-    fs::remove_file(skill.join(".gitignore")).unwrap();
+    fs::write(skill.join(".gitignore"), "!.env\n").unwrap();
     fs::write(skill.join(".env"), "PIN=1234").unwrap();
     let codexify = |args: &[&str]| {
         let mut command = sandbox.command();

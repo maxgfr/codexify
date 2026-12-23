@@ -317,6 +317,24 @@ impl Exclusions {
         Ok(result)
     }
 
+    /// Those of `names` that a `.gitignore` of the Codex home takes back by name,
+    /// as `!.env` does and `!*` does not: the user knows about them.
+    pub(crate) fn named_back(&self, names: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
+        let mut result = BTreeSet::new();
+        let (rules, _) = self.rules_in(&directories(names))?;
+        let own = &self.around[0];
+        for name in names {
+            let place = vec![(name.clone(), name.clone())];
+            let laid_out = self.scratch.lay_out(own, place, &rules)?;
+            let mut asked = path_to_git(name)?.to_vec();
+            asked.push(0);
+            if deciding_rule(&laid_out.git, &asked)?.is_some_and(|rule| rule.names_a_file_back()) {
+                result.insert(name.clone());
+            }
+        }
+        Ok(result)
+    }
+
     /// Whether git reads the file at `path` as rules.
     pub(crate) fn is_rule_file(&self, path: &Path) -> bool {
         path.file_name().is_some_and(|name| {
@@ -459,6 +477,19 @@ struct Rule {
     source: PathBuf,
     line: usize,
     pattern: Vec<u8>,
+}
+
+impl Rule {
+    fn names_a_file_back(&self) -> bool {
+        let Some(pattern) = self.pattern.strip_prefix(b"!") else {
+            return false;
+        };
+        let last = pattern.rsplit(|byte| *byte == b'/').next().unwrap_or(b"");
+        last.iter()
+            .filter(|byte| byte.is_ascii_alphanumeric())
+            .count()
+            >= 3
+    }
 }
 
 /// `name` ends with a zero byte.
