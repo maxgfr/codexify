@@ -1728,6 +1728,49 @@ fn a_pattern_with_a_wildcard_does_not_name_a_secret() {
     }
 }
 
+#[test]
+fn an_error_in_the_configuration_does_not_show_its_line() {
+    // FR-006 the parser repeats the line, which may hold a credential.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("config.toml", "model = \"one\"\n");
+        world.ok(PUSH);
+        world.ok(&["notify", "on"]);
+        world.ok(&["backup", "hooks", "on"]);
+        let value = concat!("hunter", "2-hunter2");
+        let broken = format!("model = \"one\"\npassword = \"{value}\" oops\n");
+        world.put("config.toml", &broken);
+        world.put("AGENTS.md", "# Changed");
+        for args in [
+            PULL,
+            PUSH,
+            &["backup", "push", "--quiet"],
+            &["notify", "on"],
+            &["notify", "off"],
+            &["notify", "status"],
+            &["status"],
+        ] {
+            let said = world.fails(args);
+            assert!(!said.contains(value), "{backend:?} {args:?} {said}");
+            assert!(
+                said.contains("config.toml") && said.contains("line 2"),
+                "{backend:?} {args:?} {said}"
+            );
+        }
+        for args in [&["doctor"][..], &["backup", "status"]] {
+            let (_, said) = world.run(args);
+            assert!(!said.contains(value), "{backend:?} {args:?} {said}");
+        }
+        // Nothing was begun, so nothing has to be finished
+        assert!(!world.is_restoring());
+        assert_eq!(world.read("config.toml"), Some(broken));
+        world.put("config.toml", "model = \"two\"\n");
+        world.ok(PULL);
+        assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Agents"));
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 

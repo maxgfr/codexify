@@ -1,7 +1,7 @@
 use crate::fsutil::{atomic_write, read_or_empty};
 use crate::paths::Paths;
 use crate::state::OriginalToml;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow, bail};
 use toml_edit::{DocumentMut, Item, Value};
 
 pub fn load(paths: &Paths) -> Result<DocumentMut> {
@@ -9,8 +9,25 @@ pub fn load(paths: &Paths) -> Result<DocumentMut> {
     if raw.trim().is_empty() {
         return Ok(DocumentMut::new());
     }
-    raw.parse::<DocumentMut>()
-        .with_context(|| format!("failed to parse {}", paths.config().display()))
+    parse(&raw, &paths.config().display().to_string())
+}
+
+/// The parser's own error repeats the line, which may hold a credential. This one
+/// has the number of the line and what is wrong with it.
+pub fn parse(raw: &str, name: &str) -> Result<DocumentMut> {
+    raw.parse::<DocumentMut>().map_err(|error| {
+        let line = error
+            .span()
+            .and_then(|span| raw.get(..span.start))
+            .map(|before| format!(" at line {}", before.matches('\n').count() + 1))
+            .unwrap_or_default();
+        anyhow!("failed to parse {name}{line}: {}", error.message())
+    })
+}
+
+/// A value as `capture` keeps it.
+pub fn parse_captured(raw: &str) -> Result<DocumentMut> {
+    parse(&format!("value ={raw}\n"), "a setting that was kept")
 }
 
 pub fn save(paths: &Paths, doc: &DocumentMut) -> Result<()> {
@@ -43,8 +60,7 @@ pub fn restore_key(doc: &mut DocumentMut, key: &str, original: &mut OriginalToml
     }
     match original.value.take() {
         Some(raw) => {
-            let wrapper = format!("value ={raw}\n");
-            let parsed = wrapper.parse::<DocumentMut>()?;
+            let parsed = parse_captured(&raw)?;
             let removed = doc.get(key).is_none();
             doc[key] = parsed["value"].clone();
             if let Some(prefix) = original.key_prefix.take().filter(|_| removed)
@@ -71,8 +87,7 @@ pub fn restore_table_key(
         return Ok(());
     }
     if let Some(raw) = original.value.take() {
-        let wrapper = format!("value ={raw}\n");
-        let parsed = wrapper.parse::<DocumentMut>()?;
+        let parsed = parse_captured(&raw)?;
         doc[table][key] = parsed["value"].clone();
     } else if let Some(target) = doc.get_mut(table).and_then(Item::as_table_like_mut) {
         target.remove(key);

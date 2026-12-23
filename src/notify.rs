@@ -225,8 +225,7 @@ fn restore_notifications(
 ) -> Result<()> {
     let previous = match &original.value {
         Some(raw) => Some(
-            format!("value ={raw}\n")
-                .parse::<toml_edit::DocumentMut>()?
+            codex_config::parse_captured(raw)?
                 .remove("value")
                 .context("captured notifications are empty")?,
         ),
@@ -377,7 +376,7 @@ fn chain_previous(paths: &Paths, payload: &str) {
     let Some(raw) = state.notify.value else {
         return;
     };
-    let Ok(wrapper) = format!("value ={raw}\n").parse::<toml_edit::DocumentMut>() else {
+    let Ok(wrapper) = codex_config::parse_captured(&raw) else {
         return;
     };
     let Some(array) = wrapper["value"].as_array() else {

@@ -24,7 +24,7 @@
 7. `PermissionRequest` notification hooks are asynchronous and never return an approval decision.
 8. Codexify-owned hook handlers are identified by their command and `statusMessage`; removal must target only those handlers.
 9. Backup inclusion is allow-list based. Do not replace it with a deny-list.
-10. Never print secret values. A blocked backup reports only relative file, line, and finding type.
+10. Never print secret values. A blocked backup reports only relative file, line, and finding type. Parse TOML that is the user's with `codex_config::parse`: the error of the parser repeats the line.
 11. Backup automation is best-effort and bounded; it may never block Codex startup.
 12. `purge` detaches integrations before deleting `~/.codexify`.
 13. No required runtime script may live only on a developer machine. Callbacks are internal binary subcommands.

@@ -1,3 +1,4 @@
+use crate::codex_config;
 use crate::command;
 use crate::exclusions::{
     Exclusions, Protection, RULE_FILE, Rules, directories, identity, path_from_git, read_rule_file,
@@ -635,9 +636,7 @@ fn make_executable(path: &Path) -> Result<()> {
 
 fn portable_config(paths: &Paths, bytes: &[u8]) -> Result<Vec<u8>> {
     let raw = String::from_utf8(bytes.to_vec()).context("config.toml is not UTF-8")?;
-    let mut doc = raw
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| anyhow::anyhow!("invalid config.toml; backup aborted"))?;
+    let mut doc = codex_config::parse(&raw, "config.toml")?;
     let mut state = ManagedState::load(paths)?;
     notify::restore_config(&mut doc, &mut state)?;
     Ok(encode_portable(
@@ -724,8 +723,8 @@ fn check_codex_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     if name == "config.toml" || name.ends_with(".config.toml") {
         let raw = std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?;
-        if raw.parse::<toml_edit::DocumentMut>().is_err() {
-            bail!("{name} is not valid TOML, so nothing was changed");
+        if let Err(error) = codex_config::parse(raw, &name) {
+            bail!("{error}, so nothing was changed");
         }
     } else if name == "hooks.json"
         && !serde_json::from_slice::<Value>(bytes).is_ok_and(|root| root.is_object())
@@ -1829,6 +1828,16 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         }
         if !yes && !confirm()? {
             bail!("restore cancelled");
+        }
+    }
+    // What is detached below has to be readable, or this would stop half way
+    if state.notifications_enabled {
+        codex_config::load(paths)?;
+    }
+    if state.notifications_enabled || state.backup_hooks {
+        let hooks = read_or_empty(&paths.hooks())?;
+        if !hooks.trim().is_empty() {
+            serde_json::from_str::<Value>(&hooks).context("failed to parse hooks.json")?;
         }
     }
     // From here on, a run that is cut short is taken up by the next one
