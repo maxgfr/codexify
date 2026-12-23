@@ -463,6 +463,7 @@ impl<'a> Source<'a> {
             } else {
                 bytes = encode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
             }
+            check_codex_file(relative, &bytes)?;
             fs::write(&destination, bytes)?;
             if command::is_executable(&source) {
                 make_executable(&destination)?;
@@ -624,6 +625,26 @@ pub fn allowed_files(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(result.into_iter().collect())
+}
+
+/// What Codex could not start with. Only its own files, which are at the top: one
+/// in a skill may be a template, or anything else.
+fn check_codex_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path.to_string_lossy();
+    if path.components().count() != 1 {
+        return Ok(());
+    }
+    if name == "config.toml" || name.ends_with(".config.toml") {
+        let raw = std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?;
+        if raw.parse::<toml_edit::DocumentMut>().is_err() {
+            bail!("{name} is not valid TOML, so nothing was changed");
+        }
+    } else if name == "hooks.json"
+        && !serde_json::from_slice::<Value>(bytes).is_ok_and(|root| root.is_object())
+    {
+        bail!("hooks.json is not valid, so nothing was changed");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1580,16 +1601,7 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         ensure_restore_target(&paths.codex, path)?;
         let source = fs::read(snapshot.join(path))?;
         let portable = decode_portable(&source, paths.home.to_string_lossy().as_bytes());
-        if path == Path::new("config.toml") || path.to_string_lossy().ends_with(".config.toml") {
-            let raw = std::str::from_utf8(&portable).context("backup config is not UTF-8")?;
-            if raw.parse::<toml_edit::DocumentMut>().is_err() {
-                bail!("backup contains invalid TOML: {}", path.display());
-            }
-        } else if path == Path::new("hooks.json")
-            && !serde_json::from_slice::<Value>(&portable).is_ok_and(|root| root.is_object())
-        {
-            bail!("backup contains invalid hooks.json");
-        }
+        check_codex_file(path, &portable).context("the backup cannot be restored")?;
         let current = fs::read(paths.codex.join(path)).ok();
         if current.as_deref() != Some(&portable) || lacks_executable_bit(paths, snapshot, path) {
             changes.push(format!(

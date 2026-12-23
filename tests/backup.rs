@@ -1305,6 +1305,34 @@ fn an_exposed_file_is_reported_when_its_rule_comes_late() {
     }
 }
 
+#[test]
+fn a_skill_may_hold_a_configuration_that_codex_would_not_read() {
+    // FR-006 every pull refused a backup with a template in a skill.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        let template = "name = {{name}}\n";
+        for name in ["skills/x/template.config.toml", "skills/x/config.toml"] {
+            world.put(name, template);
+        }
+        world.put("skills/x/hooks.json", "{{hooks}}");
+        world.ok(PUSH);
+        // As older versions pushed one
+        world.publish_as_before("skills/y/old.config.toml", template);
+        fs::remove_dir_all(world.codex.join("skills")).unwrap();
+        world.ok(PULL);
+        for name in ["skills/x/template.config.toml", "skills/y/old.config.toml"] {
+            assert_eq!(world.read(name).as_deref(), Some(template), "{backend:?}");
+        }
+        // One of Codex itself is refused when it is pushed, not when it is needed
+        world.put("work.config.toml", template);
+        let message = world.fails(PUSH);
+        assert!(message.contains("work.config.toml"), "{message}");
+        world.publish_as_before("work.config.toml", template);
+        world.fails(PULL);
+    }
+}
+
 /// A small generator, so that a failure is replayed from its seed.
 struct Random(u64);
 
