@@ -726,12 +726,24 @@ fn check_codex_file(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Err(error) = codex_config::parse(raw, &name) {
             bail!("{error}, so nothing was changed");
         }
-    } else if name == "hooks.json"
-        && !serde_json::from_slice::<Value>(bytes).is_ok_and(|root| root.is_object())
-    {
+    } else if name == "hooks.json" && !serde_json::from_slice(bytes).is_ok_and(takes_hooks) {
         bail!("hooks.json is not valid, so nothing was changed");
     }
     Ok(())
+}
+
+/// Whether the handlers of Codexify can be added to this `hooks.json`.
+fn takes_hooks(root: Value) -> bool {
+    let events = match root.as_object().map(|root| root.get("hooks")) {
+        Some(None) => return true,
+        Some(Some(events)) => events.as_object(),
+        None => None,
+    };
+    events.is_some_and(|events| {
+        ["Stop", "PermissionRequest"]
+            .iter()
+            .all(|event| events.get(*event).is_none_or(Value::is_array))
+    })
 }
 
 /// Whether a file with this name holds secrets by convention. The scan reads the
@@ -1139,8 +1151,11 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
     copy_tree(&source, snapshot)?;
     refuse_names_that_meet(
         &source,
-        git.bytes(&["ls-files", "-z", "--", "."])?
+        git.bytes(&["ls-files", "--stage", "-z", "--", "."])?
             .split(|byte| *byte == 0)
+            // Regular files, and no submodule
+            .filter(|entry| entry.starts_with(b"100"))
+            .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
             .filter_map(|name| path_from_git(name).ok())
             .filter_map(|name| Some(name.strip_prefix("codex").ok()?.to_path_buf())),
     )
@@ -1159,40 +1174,52 @@ fn one_file(one: &Path, other: &Path, root: &Path) -> String {
 /// Create a file in a tree that is being made, where each name must be new.
 fn write_new(root: &Path, relative: &Path, bytes: &[u8]) -> Result<PathBuf> {
     let path = root.join(relative);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::File::create_new(&path) {
+    let folder = path.parent().context("a file needs a folder")?;
+    let error = match fs::create_dir_all(folder).and_then(|()| fs::File::create_new(&path)) {
         Ok(mut file) => {
             file.write_all(bytes)?;
-            Ok(path)
+            return Ok(path);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let other = WalkDir::new(root)
-                .into_iter()
-                .flatten()
-                .find(|entry| same_file(entry.path(), &path))
-                .and_then(|entry| Some(entry.path().strip_prefix(root).ok()?.to_path_buf()))
-                .unwrap_or_default();
-            bail!(one_file(&other, relative, root))
-        }
-        Err(error) => Err(error).with_context(|| format!("cannot create {}", path.display())),
+        Err(error) => error,
+    };
+    // Its place may be taken, or a file may be where it needs a folder
+    let taken = path
+        .ancestors()
+        .find(|place| place.symlink_metadata().is_ok())
+        .filter(|place| *place == path || place.is_file());
+    if let Some(place) = taken {
+        let other = WalkDir::new(root)
+            .into_iter()
+            .flatten()
+            .find(|entry| same_file(entry.path(), place))
+            .and_then(|entry| Some(entry.path().strip_prefix(root).ok()?.to_path_buf()))
+            .unwrap_or_default();
+        bail!(one_file(&other, relative, root))
     }
+    Err(error).with_context(|| format!("cannot create {}", path.display()))
 }
 
 /// Two names of the backup may be one file here, such as `File` and `file` on
-/// macOS. One would be lost, and then disappear from the backup too.
+/// macOS. One would be lost, and then disappear from the backup too. So would
+/// `File` next to `file/data`: git leaves only the last one it wrote.
 fn refuse_names_that_meet(root: &Path, names: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let names: Vec<_> = names.collect();
     let mut files = BTreeMap::new();
-    for name in names {
-        let path = root.join(&name);
+    for name in &names {
+        let path = root.join(name);
         if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            continue;
+            let lower = |name: &Path| PathBuf::from(name.to_string_lossy().to_lowercase());
+            let other = names.iter().find(|other| {
+                let (one, other) = (lower(name), lower(other));
+                one != other && (one.starts_with(&other) || other.starts_with(&one))
+            });
+            let other = other.map_or(Path::new("a similar name"), PathBuf::as_path);
+            bail!(one_file(name, other, root));
         }
         if let Some(other) = files.insert(fs::canonicalize(&path)?, name.clone())
-            && other != name
+            && other != *name
         {
-            bail!(one_file(&other, &name, root));
+            bail!(one_file(&other, name, root));
         }
     }
     Ok(())
@@ -1878,8 +1905,11 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     let mut journal = Journal::new(paths, &temporary)?;
     state.restoring = Some(restoring.clone());
     state.save(paths)?;
-    let Err(reason) = apply(paths, snapshot, &plan, &state, &mut journal) else {
-        return finish_restore(paths, &restoring);
+    // What was detached may not fit what was restored
+    let done = apply(paths, snapshot, &plan, &state, &mut journal)
+        .and_then(|()| finish_restore(paths, &restoring));
+    let Err(reason) = done else {
+        return Ok(());
     };
     // An earlier run that was cut short is still not finished
     let undone = journal.undo().and_then(|()| {

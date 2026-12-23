@@ -974,8 +974,12 @@ fn names_that_look_alike_stay_apart() {
 
 #[test]
 fn a_backup_with_two_names_for_one_file_here_is_refused() {
-    // FR-006 one of `File` and `file` replaced the other without a word.
-    for backend in BACKENDS {
+    // FR-006 one of `File` and `file` replaced the other without a word. So did
+    // `file/data`, in the cache where git writes them.
+    for (backend, other) in BACKENDS
+        .into_iter()
+        .flat_map(|it| [(it, "file"), (it, "file/data")])
+    {
         let world = World::new(backend);
         if !world.ignores_case() {
             return;
@@ -985,7 +989,7 @@ fn a_backup_with_two_names_for_one_file_here_is_refused() {
         match backend {
             Backend::Gist => {
                 world.publish_as_before("skills/x/File", "one");
-                world.publish_as_before("skills/x/file", "two");
+                world.publish_as_before(&format!("skills/x/{other}"), "two");
             }
             // Only the index can hold both here
             Backend::Repo => {
@@ -994,7 +998,7 @@ fn a_backup_with_two_names_for_one_file_here_is_refused() {
                     world.temp.path(),
                     &["clone", "--quiet", text(&world.remote()), "work"],
                 );
-                for name in ["File", "file"] {
+                for name in ["File", other] {
                     let source = world.temp.path().join("content");
                     fs::write(&source, name).unwrap();
                     let object = world.git(&work, &["hash-object", "-w", text(&source)]);
@@ -1807,6 +1811,41 @@ fn a_restore_that_fails_half_way_is_undone() {
         world.ok(PULL);
         assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Agents"));
         assert!(world.read("skills/mine").is_none());
+    }
+}
+
+#[test]
+fn a_restore_whose_hooks_cannot_be_attached_changes_nothing() {
+    // FR-006 the files were there, then every run failed at the hooks, and nothing
+    // could be pushed any more.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.ok(PUSH);
+        for (name, content) in [
+            ("hooks.json", r#"{"hooks":{"Stop":{}}}"#),
+            ("hooks.json", r#"{"hooks":{"PermissionRequest":{}}}"#),
+            ("hooks.json", r#"{"hooks":[]}"#),
+            ("config.toml", "tui = 3\n"),
+        ] {
+            world.publish_as_before(name, content);
+            world.ok(&["backup", "hooks", "on"]);
+            world.ok(&["notify", "on"]);
+            world.put("AGENTS.md", "# Changed");
+            world.put("skills/mine", "local");
+            let before = world.local_files();
+            for _ in 0..2 {
+                let message = world.fails(PULL);
+                assert!(
+                    message.contains(name) || message.contains("undone"),
+                    "{message}"
+                );
+                assert_eq!(world.local_files(), before, "{backend:?} {content}");
+                assert!(!world.is_restoring(), "{backend:?} {content}");
+            }
+            // So the next push still works, and mends the backup
+            world.ok(PUSH);
+        }
     }
 }
 
