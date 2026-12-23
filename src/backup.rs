@@ -1,6 +1,6 @@
 use crate::command;
 use crate::exclusions::{
-    Exclusions, Protection, RULE_FILE, Rules, directories, path_from_git, read_rule_file,
+    Exclusions, Protection, RULE_FILE, Rules, directories, identity, path_from_git, read_rule_file,
     same_file, topmost,
 };
 use crate::fsutil::{
@@ -475,10 +475,6 @@ impl<'a> Source<'a> {
         fs::create_dir_all(target)?;
         for relative in self.files.difference(&self.excluded) {
             let source = paths.codex.join(relative);
-            let destination = target.join(relative);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
             let mut bytes = fs::read(&source)?;
             if relative == Path::new("config.toml") {
                 bytes = portable_config(paths, &bytes)?;
@@ -488,10 +484,19 @@ impl<'a> Source<'a> {
                 bytes = encode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
             }
             check_codex_file(relative, &bytes)?;
-            fs::write(&destination, bytes)?;
+            let destination = write_new(target, relative, &bytes)?;
             if command::is_executable(&source) {
                 make_executable(&destination)?;
             }
+        }
+        // `A/x` and `a/y` end up in one folder there, under one of its names
+        let copied: BTreeSet<_> = allowed_files(target)?.into_iter().collect();
+        if let Some(lost) = self
+            .files
+            .difference(&self.excluded)
+            .find(|file| !copied.contains(*file))
+        {
+            bail!(one_file(lost, Path::new("a similar name"), target));
         }
         Ok(())
     }
@@ -1064,6 +1069,40 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
     )
 }
 
+fn one_file(one: &Path, other: &Path, root: &Path) -> String {
+    format!(
+        "two files would be one in {}, so nothing was changed: {} and {}. Rename one of them \
+         where it comes from, or use a folder that tells such names apart",
+        root.display(),
+        one.display(),
+        other.display()
+    )
+}
+
+/// Create a file in a tree that is being made, where each name must be new.
+fn write_new(root: &Path, relative: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::File::create_new(&path) {
+        Ok(mut file) => {
+            file.write_all(bytes)?;
+            Ok(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let other = WalkDir::new(root)
+                .into_iter()
+                .flatten()
+                .find(|entry| same_file(entry.path(), &path))
+                .and_then(|entry| Some(entry.path().strip_prefix(root).ok()?.to_path_buf()))
+                .unwrap_or_default();
+            bail!(one_file(&other, relative, root))
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot create {}", path.display())),
+    }
+}
+
 /// Two names of the backup may be one file here, such as `File` and `file` on
 /// macOS. One would be lost, and then disappear from the backup too.
 fn refuse_names_that_meet(root: &Path, names: impl Iterator<Item = PathBuf>) -> Result<()> {
@@ -1076,12 +1115,7 @@ fn refuse_names_that_meet(root: &Path, names: impl Iterator<Item = PathBuf>) -> 
         if let Some(other) = files.insert(fs::canonicalize(&path)?, name.clone())
             && other != name
         {
-            bail!(
-                "the backup has two files that would be one on this machine, so nothing was \
-                 changed: {} and {}. Rename one where the backup comes from and push again",
-                other.display(),
-                name.display()
-            );
+            bail!(one_file(&other, &name, root));
         }
     }
     Ok(())
@@ -1371,16 +1405,12 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
             .get(flat)
             .with_context(|| format!("gist file '{flat}' is missing"))?;
         let content = hex_decode(&gist_file_content(file)?)?;
-        let target = snapshot.join(safe);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target, content)?;
+        let target = write_new(snapshot, &safe, &content)?;
         if executables.contains(relative) {
             make_executable(&target)?;
         }
     }
-    refuse_names_that_meet(snapshot, manifest.values().map(PathBuf::from))
+    Ok(())
 }
 
 fn create_secret_gist() -> Result<String> {
@@ -1744,8 +1774,15 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         remove_backup_hook(paths)?;
     }
     let mut journal = Journal::new(paths, &temporary)?;
+    let mut written: BTreeMap<_, &PathBuf> = BTreeMap::new();
+    let mut refused = None;
     for path in &plan.write {
         let target = paths.codex.join(path);
+        // Only the file system of the target knows which names are one
+        if let Some(other) = identity(&target).and_then(|file| written.get(&file)) {
+            refused = Some(anyhow::anyhow!(one_file(other, path, &paths.codex)));
+            break;
+        }
         journal.note(path)?;
         let bytes = fs::read(snapshot.join(path))?;
         let restored = decode_portable(&bytes, paths.home.to_string_lossy().as_bytes());
@@ -1754,14 +1791,18 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         if lacks_executable_bit(paths, snapshot, path) {
             make_executable(&target)?;
         }
+        written.extend(identity(&target).map(|file| (file, path)));
     }
-    for path in &plan.delete {
-        let target = paths.codex.join(path);
-        journal.note(path)?;
-        backup_before_write(&target, &paths.state)?;
-        fs::remove_file(target)?;
+    if refused.is_none() {
+        for path in &plan.delete {
+            let target = paths.codex.join(path);
+            journal.note(path)?;
+            backup_before_write(&target, &paths.state)?;
+            fs::remove_file(target)?;
+        }
+        refused = plan.before.check(paths).err();
     }
-    if let Err(reason) = plan.before.check(paths) {
+    if let Some(reason) = refused {
         journal.undo()?;
         // An earlier run that was cut short is still not finished
         if !goes_on {
@@ -1905,10 +1946,8 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
         if entry.file_type().is_dir() {
             fs::create_dir_all(&destination)?;
         } else if entry.file_type().is_file() {
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(entry.path(), destination)?;
+            write_new(target, relative, &fs::read(entry.path())?)?;
+            fs::set_permissions(&destination, entry.metadata()?.permissions())?;
         }
     }
     Ok(())

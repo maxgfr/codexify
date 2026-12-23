@@ -271,6 +271,16 @@ impl World {
         }
     }
 
+    /// The same for a backup that may still be empty.
+    #[cfg(target_os = "macos")]
+    fn published_or_nothing(&self) -> BTreeSet<String> {
+        let refs = self.remote().join("refs/heads");
+        if self.backend == Backend::Repo && fs::read_dir(refs).unwrap().next().is_none() {
+            return BTreeSet::new();
+        }
+        self.published()
+    }
+
     /// The names in every commit that the remote holds.
     fn ever_published(&self) -> BTreeSet<String> {
         if self.backend == Backend::Gist {
@@ -1511,6 +1521,101 @@ fn an_exposed_file_is_reported_whatever_the_backup_says_of_it() {
             pushed.contains("WARNING") && pushed.contains("  skills/x/.env\n"),
             "{backend:?} {pushed}"
         );
+    }
+}
+
+/// A volume that tells `File` from `file`, which the one of macOS does not.
+#[cfg(target_os = "macos")]
+struct Volume(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Volume {
+    fn new(world: &World) -> Self {
+        let image = world.temp.path().join("volume.dmg");
+        let place = world.temp.path().join("volume");
+        fs::create_dir(&place).unwrap();
+        let hdiutil = |args: &[&str]| {
+            // It is sometimes busy with another image
+            for _ in 0..10 {
+                let output = Command::new("/usr/bin/hdiutil")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                if output.status.success() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            panic!("hdiutil {args:?} failed");
+        };
+        let kind = "Case-sensitive APFS";
+        hdiutil(&[
+            "create",
+            "-quiet",
+            "-size",
+            "20m",
+            "-fs",
+            kind,
+            text(&image),
+        ]);
+        let attach = ["attach", "-quiet", "-nobrowse", "-mountpoint", text(&place)];
+        hdiutil(&[&attach[..], &[text(&image)]].concat());
+        Self(place)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet", "-force", text(&self.0)])
+            .output();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn names_that_meet_on_the_way_are_not_lost() {
+    // FR-006 the temporary folder, the cache and the Codex home may be on volumes
+    // that do not agree about which names are one.
+    for backend in BACKENDS {
+        let mut world = World::new(backend);
+        let volume = Volume::new(&world);
+        let here = world.codex.clone();
+        world.codex = volume.0.join("codex");
+        world.put("AGENTS.md", "# Agents");
+        world.put("skills/x/File", "one");
+        world.put("skills/x/file", "two");
+        let message = world.fails(PUSH);
+        assert!(
+            message.contains("skills/x/File") && message.contains("skills/x/file"),
+            "{backend:?} {message}"
+        );
+        assert!(world.published_or_nothing().is_empty(), "{backend:?}");
+        if backend == Backend::Repo {
+            continue;
+        }
+        // Where the snapshot can hold both, they are backed up
+        let temporary = volume.0.join("tmp");
+        fs::create_dir(&temporary).unwrap();
+        let with_volume = |args: &[&str], world: &World| {
+            let output = world.command(args).env("TMPDIR", &temporary).output();
+            let output = output.unwrap();
+            (output.status.success(), said(&output))
+        };
+        let (success, message) = with_volume(PUSH, &world);
+        assert!(success, "{message}");
+        world.apply_request();
+        assert_eq!(world.published().len(), 3);
+        // And a restore where they meet changes nothing
+        world.codex = here;
+        world.put("AGENTS.md", "# Changed");
+        world.put("skills/mine", "local");
+        let before = world.local_files();
+        let (success, message) = with_volume(PULL, &world);
+        assert!(!success && message.contains("skills/x/File"), "{message}");
+        assert_eq!(world.local_files(), before);
+        assert!(!world.is_restoring());
     }
 }
 
