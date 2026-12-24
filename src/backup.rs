@@ -1824,12 +1824,8 @@ fn local_spellings(root: &Path, local: &BTreeSet<PathBuf>, file: &Path) -> Vec<P
         .collect()
 }
 
-fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
-    let mut state = ManagedState::load(paths)?;
-    if let Some(interrupted) = &state.restoring {
-        remove_temporary_files(paths, interrupted)?;
-    }
-    let plan = plan_restore(paths, snapshot, &mode, state.restoring.as_ref())?;
+/// What `plan` does to the files as they are now, for the user to confirm.
+fn restore_diff(paths: &Paths, snapshot: &Path, plan: &RestorePlan) -> Result<Vec<String>> {
     let mut changes = Vec::new();
     for path in &plan.write {
         ensure_restore_target(&paths.codex, path)?;
@@ -1848,6 +1844,16 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     for path in &plan.delete {
         changes.push(format!("D {}", path.display()));
     }
+    Ok(changes)
+}
+
+fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
+    let mut state = ManagedState::load(paths)?;
+    if let Some(interrupted) = &state.restoring {
+        remove_temporary_files(paths, interrupted)?;
+    }
+    let plan = plan_restore(paths, snapshot, &mode, state.restoring.as_ref())?;
+    let changes = restore_diff(paths, snapshot, &plan)?;
     if !plan.kept_rules.is_empty() {
         println!("Left as they are, because they tell git what to ignore on this machine:");
         print_list(
@@ -1878,6 +1884,16 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
         }
         if !yes && !confirm()? {
             bail!("restore cancelled");
+        }
+        // The answer may have taken a while
+        if !yes {
+            if restore_diff(paths, snapshot, &plan)? != changes {
+                bail!(
+                    "the configuration changed while this waited for an answer, so nothing was \
+                     restored; run this again"
+                );
+            }
+            state = ManagedState::load(paths)?;
         }
     }
     // What is detached below has to be readable, or this would stop half way
@@ -2253,6 +2269,16 @@ fn flatten_name(relative: &str) -> String {
     format!("codexify-{}", hex_encode(relative.as_bytes()))
 }
 
+/// Whether `input` begins with the home as a whole, and not with a longer name:
+/// `/home/ann` is not in `/home/anna`.
+fn is_home(input: &[u8], home: &[u8]) -> bool {
+    let continues = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    !matches!(home, b"" | b"/")
+        && input
+            .strip_prefix(home)
+            .is_some_and(|rest| home.ends_with(b"/") || !rest.first().is_some_and(continues))
+}
+
 fn encode_portable(input: &[u8], home: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len());
     let mut index = 0;
@@ -2297,16 +2323,6 @@ fn decode_portable(input: &[u8], home: &[u8]) -> Vec<u8> {
             output.push(input[index]);
             index += 1;
         }
-/// Whether `input` begins with the home as a whole, and not with a longer name:
-/// `/home/ann` is not in `/home/anna`.
-fn is_home(input: &[u8], home: &[u8]) -> bool {
-    let continues = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-    !matches!(home, b"" | b"/")
-        && input
-            .strip_prefix(home)
-            .is_some_and(|rest| home.ends_with(b"/") || !rest.first().is_some_and(continues))
-}
-
     }
     output
 }
@@ -2755,13 +2771,6 @@ mod tests {
     }
 
     #[test]
-    fn gist_names_and_contents_are_injective_and_binary_safe() {
-        assert_ne!(flatten_name("skills/a_/b"), flatten_name("skills/a/_b"));
-        let bytes = b"\x00\xffbinary";
-        assert_eq!(hex_decode(&hex_encode(bytes)).unwrap(), bytes);
-    }
-}
-    #[test]
     fn only_a_whole_home_path_is_made_portable() {
         // FR-006 `/home/anna` was restored as `/home/boba` under `/home/bob`.
         let home = b"/home/ann";
@@ -2790,3 +2799,10 @@ mod tests {
         assert_eq!(encode_portable(b"https://a.b/c", b"/"), b"https://a.b/c");
     }
 
+    #[test]
+    fn gist_names_and_contents_are_injective_and_binary_safe() {
+        assert_ne!(flatten_name("skills/a_/b"), flatten_name("skills/a/_b"));
+        let bytes = b"\x00\xffbinary";
+        assert_eq!(hex_decode(&hex_encode(bytes)).unwrap(), bytes);
+    }
+}

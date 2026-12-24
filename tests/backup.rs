@@ -5,10 +5,11 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1761,6 +1762,59 @@ fn a_checkout_that_was_a_submodule_of_the_backup_does_not_stop_a_push() {
         assert!(!world.published().contains("skills/x/b"));
         world.ok(PUSH);
     }
+}
+
+/// Run `during` while a restore waits for its answer, which is yes.
+fn pull_while(world: &World, during: impl FnOnce()) -> (bool, String) {
+    let mut child = world
+        .command(&["backup", "pull"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = Vec::new();
+    let stdout = child.stdout.as_mut().unwrap();
+    while !output.ends_with(b"[y/N] ") {
+        let mut byte = [0];
+        stdout.read_exact(&mut byte).unwrap();
+        output.push(byte[0]);
+    }
+    during();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    (output.status.success(), said(&output))
+}
+
+#[test]
+fn a_restore_does_not_replace_what_changed_while_it_waited() {
+    // FR-006 only the files of the diff were confirmed.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# Agents");
+    world.put("skills/x/a", "text");
+    world.ok(PUSH);
+    world.put("AGENTS.md", "# Changed");
+    let (success, message) = pull_while(&world, || world.put("skills/x/a", "a new edit"));
+    assert!(!success, "{message}");
+    assert_eq!(world.read("skills/x/a").as_deref(), Some("a new edit"));
+    assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Changed"));
+    assert!(!world.is_restoring());
+}
+
+#[test]
+fn a_restore_keeps_the_settings_changed_while_it_waited() {
+    // FR-006 the state read before the question was written back after it.
+    let world = World::new(Backend::Repo);
+    world.put("AGENTS.md", "# Agents");
+    world.ok(PUSH);
+    world.ok(&["backup", "auto", "on"]);
+    world.put("AGENTS.md", "# Changed");
+    let (success, message) = pull_while(&world, || {
+        world.ok(&["backup", "auto", "off"]);
+    });
+    assert!(success, "{message}");
+    let status = world.ok(&["backup", "status"]);
+    assert!(status.contains("auto = false"), "{status}");
 }
 
 #[test]
