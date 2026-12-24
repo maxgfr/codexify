@@ -519,8 +519,8 @@ pub fn native_command_spec(
         return ("osascript".to_owned(), vec!["-e".to_owned(), script]);
     }
     if wsl {
-        let escaped_body = body.replace('\'', "''");
-        let escaped_title = title.replace('\'', "''");
+        let escaped_body = powershell_text(body);
+        let escaped_title = powershell_text(title);
         let script = format!(
             "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); [System.Windows.Forms.MessageBox]::Show('{escaped_body}','{escaped_title}')"
         );
@@ -539,6 +539,18 @@ pub fn native_command_spec(
         // A message may start with a dash: a Markdown list does.
         vec!["--".to_owned(), title.to_owned(), body.to_owned()],
     )
+}
+
+/// For a string between apostrophes. PowerShell takes the curly quotes for one too.
+fn powershell_text(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    for character in value.chars() {
+        result.push(character);
+        if matches!(character, '\'' | '\u{2018}'..='\u{201b}') {
+            result.push(character);
+        }
+    }
+    result
 }
 
 fn apple_script_string(value: &str) -> String {
@@ -771,6 +783,18 @@ mod tests {
         assert_eq!(backend_for(Some("WezTerm"), false), "wezterm");
         assert_eq!(backend_for(Some("Apple_Terminal"), false), "terminal.app");
         assert_eq!(backend_for(Some("anything"), true), "kitty");
+    }
+
+    #[test]
+    fn a_curly_quote_does_not_end_a_powershell_string() {
+        // FR-002 PowerShell reads each of these as an apostrophe, so what followed
+        // one in a message of the model was run as a command.
+        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
+            let message = format!("It{quote}s done");
+            let (_, args) = native_command_spec("linux", true, "Codex", &message);
+            let doubled = format!("('It{quote}{quote}s done','Codex')");
+            assert!(args[3].contains(&doubled), "{}", args[3]);
+        }
     }
 
     #[test]
