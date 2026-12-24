@@ -1,3 +1,17 @@
+## [0.5.3](https://github.com/maxgfr/codexify/compare/v0.5.2...v0.5.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **backup:** check what a killed restore had changed ([5fb2e2d](https://github.com/maxgfr/codexify/commit/5fb2e2d0ef1bd86e11818dea1251e4342db8d1ba))
+* **backup:** keep the skills that an old backup has only a name for ([910d48d](https://github.com/maxgfr/codexify/commit/910d48de01dae7248de6ce705db6048918753536))
+* **backup:** make only whole home paths portable ([b420778](https://github.com/maxgfr/codexify/commit/b420778ea876aaf21cbebecd6086558a03707afe))
+* **backup:** restore onto the configuration as it is after the answer ([ce211c6](https://github.com/maxgfr/codexify/commit/ce211c6005092f72af5b152df7086d07540f3903))
+* **backup:** save the empty files of a backup to a gist ([2439a4d](https://github.com/maxgfr/codexify/commit/2439a4d49c7ad9e26ea0c138ee9193b8c8486267))
+* **notify:** keep a curly quote inside the PowerShell string ([cf4d1b1](https://github.com/maxgfr/codexify/commit/cf4d1b1655c1bb34956571566247116bc2cc100d))
+* **purge:** never delete the Codex home with the state directory ([9a2a013](https://github.com/maxgfr/codexify/commit/9a2a01364d714225495116ec95775cb82ee3904c))
+* **purge:** refuse an argument instead of deleting everything ([50e54dc](https://github.com/maxgfr/codexify/commit/50e54dc08d56ec200e6ca06f9400d6b876a2b259))
+
 ## [0.5.2](https://github.com/maxgfr/codexify/compare/v0.5.1...v0.5.2) (2026-12-23)
 
 
