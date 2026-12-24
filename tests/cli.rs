@@ -2080,3 +2080,20 @@ fn purge_takes_no_argument() {
         assert!(sandbox.state.join("state.json").exists(), "{argument}");
     }
 }
+
+#[test]
+fn purge_never_deletes_the_codex_home() {
+    // FR-001 CODEXIFY_STATE_DIR may name the Codex home, or a folder around it.
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.codex.join("auth.json"), "{}").unwrap();
+    for state in [sandbox.codex.as_path(), sandbox.temp.path()] {
+        sandbox
+            .command()
+            .env("CODEXIFY_STATE_DIR", state)
+            .arg("purge")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("nothing was changed"));
+        assert!(sandbox.codex.join("auth.json").exists());
+    }
+}

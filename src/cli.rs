@@ -10,6 +10,7 @@ use crate::profiles;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs;
+use std::path::Path;
 
 pub fn dispatch(paths: &Paths, args: Vec<OsString>) -> Result<i32> {
     let first = args.first().and_then(|value| value.to_str());
@@ -227,6 +228,18 @@ fn passthrough(program: &str, args: &[OsString]) -> Result<i32> {
 }
 
 fn purge(paths: &Paths) -> Result<i32> {
+    // The state directory goes as a whole, wherever CODEXIFY_STATE_DIR points
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let state_directory = real(&paths.state);
+    if [&paths.codex, &paths.home]
+        .iter()
+        .any(|path| real(path).starts_with(&state_directory))
+    {
+        bail!(
+            "the state directory {} holds more than the state of Codexify, so nothing was changed",
+            paths.state.display()
+        );
+    }
     let state = crate::state::ManagedState::load(paths)?;
     notify::off(paths)?;
     backup::set_hooks(paths, &std::env::current_exe()?, false)?;
