@@ -1893,20 +1893,44 @@ fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool
     // From here on, a run that is cut short is taken up by the next one
     let interrupted = state.restoring.take();
     let goes_on = interrupted.is_some();
-    let changed: Vec<_> = plan.write.iter().chain(&plan.delete).cloned().collect();
+    let mut earlier = BTreeMap::new();
+    if let Some(interrupted) = &interrupted {
+        for (file, copy) in &interrupted.copies {
+            let (file, copy) = (safe_relative(file)?, safe_relative(copy)?);
+            if paths.restore_copies().join(&copy).is_file()
+                && is_as_restored(paths, snapshot, &file)?
+            {
+                earlier.insert(file, copy);
+            }
+        }
+    } else {
+        // Of a run that was killed when it had finished
+        remove_copies(paths)?;
+    }
+    let changed: BTreeSet<_> = plan.write.iter().chain(&plan.delete).cloned().collect();
+    let changed: Vec<_> = changed.into_iter().chain(earlier.keys().cloned()).collect();
     let temporary = temporary_files(paths, &changed)?;
+    let copies = temporary
+        .iter()
+        .map(|(file, temporary)| (file, copy_name(temporary)))
+        // The first one is the user's file
+        .chain(earlier.iter().map(|(file, copy)| (file, copy.as_path())))
+        .filter_map(|(file, copy)| Some((file.to_str()?.to_owned(), copy.to_str()?.to_owned())))
+        .collect();
     let restoring = Restoring {
         mode,
         temporary: temporary.values().cloned().collect(),
         notifications: state.notifications_enabled
             || interrupted.is_some_and(|earlier| earlier.notifications),
         excluded: plan.excluded.clone(),
+        copies,
     };
     let mut journal = Journal::new(paths, &temporary)?;
     state.restoring = Some(restoring.clone());
     state.save(paths)?;
     // What was detached may not fit what was restored
     let done = apply(paths, snapshot, &plan, &state, &mut journal)
+        .and_then(|()| give_back(paths, &earlier, &temporary))
         .and_then(|()| finish_restore(paths, &restoring));
     let Err(reason) = done else {
         return Ok(());
@@ -1968,11 +1992,79 @@ fn apply(
     plan.before.check(paths, &journal.changed())
 }
 
+/// Whether `file` is gone, or what the backup says: not changed by the user since
+/// a restore was killed.
+fn is_as_restored(paths: &Paths, snapshot: &Path, file: &Path) -> Result<bool> {
+    let here = paths.codex.join(file);
+    if here.symlink_metadata().is_err() {
+        return Ok(true);
+    }
+    let Ok(content) = fs::read(snapshot.join(file)) else {
+        return Ok(false);
+    };
+    let content = decode_portable(&content, paths.home.to_string_lossy().as_bytes());
+    Ok(here.is_file() && fs::read(here)? == content)
+}
+
+/// Give back the files that an earlier run replaced or deleted, and that git
+/// excludes by the rules that are here now. It was killed before it could ask, and
+/// this run does not see that they were there.
+fn give_back(
+    paths: &Paths,
+    earlier: &BTreeMap<PathBuf, PathBuf>,
+    temporary: &BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    if earlier.is_empty() {
+        return Ok(());
+    }
+    let (files, _) = allowed_entries(&paths.codex)?;
+    let names = earlier.keys().cloned().collect();
+    let excluded = Exclusions::new(paths, &files)?.now(&names, &Rules::new())?;
+    for file in &excluded {
+        ensure_restore_target(&paths.codex, file)?;
+        let copy = paths.restore_copies().join(&earlier[file]);
+        put_copy_back(paths, &copy, file, &temporary[file])?;
+    }
+    if !excluded.is_empty() {
+        println!("Given back as they were, because git ignores them by the restored rules:");
+        for file in &excluded {
+            println!("  {}", file.display());
+        }
+    }
+    Ok(())
+}
+
+fn put_copy_back(paths: &Paths, copy: &Path, path: &Path, temporary: &str) -> Result<()> {
+    let file = paths.codex.join(path);
+    let temporary = paths.codex.join(temporary);
+    atomic_write_through(&file, &fs::read(copy)?, &paths.state, Some(&temporary))?;
+    let permissions = fs::metadata(copy)?.permissions();
+    if fs::metadata(&file)?.permissions() != permissions {
+        fs::set_permissions(&file, permissions)?;
+    }
+    Ok(())
+}
+
+/// The name of the copy of a file, which is that of its temporary file: no other
+/// run has the same.
+fn copy_name(temporary: &str) -> &Path {
+    let path = Path::new(temporary);
+    path.file_name().map_or(path, Path::new)
+}
+
+fn remove_copies(paths: &Paths) -> Result<()> {
+    let folder = paths.restore_copies();
+    if folder.symlink_metadata().is_ok() {
+        fs::remove_dir_all(&folder)
+            .with_context(|| format!("cannot delete {}", folder.display()))?;
+    }
+    Ok(())
+}
+
 /// The files as they were before a restore, to put them back.
 struct Journal<'a> {
     paths: &'a Paths,
     temporary: &'a BTreeMap<PathBuf, String>,
-    copies: tempfile::TempDir,
     /// In order, and whether there was a file
     noted: Vec<(PathBuf, bool)>,
     /// Those that were not there
@@ -1981,24 +2073,35 @@ struct Journal<'a> {
 
 impl<'a> Journal<'a> {
     fn new(paths: &'a Paths, temporary: &'a BTreeMap<PathBuf, String>) -> Result<Self> {
+        let copies = paths.restore_copies();
+        fs::create_dir_all(&copies)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&copies, fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self {
             paths,
             temporary,
-            copies: tempfile::tempdir()?,
             noted: Vec::new(),
             folders: BTreeSet::new(),
         })
     }
 
-    fn copy(&self, index: usize) -> PathBuf {
-        self.copies.path().join(index.to_string())
+    fn copy(&self, path: &Path) -> PathBuf {
+        let name = copy_name(&self.temporary[path]);
+        self.paths.restore_copies().join(name)
     }
 
     fn note(&mut self, path: &Path) -> Result<()> {
         let file = self.paths.codex.join(path);
         let exists = file.is_file();
         if exists {
-            fs::copy(&file, self.copy(self.noted.len()))?;
+            // Whole or not there, for a run that is killed
+            let copy = self.copy(path);
+            let part = copy.with_extension("part");
+            fs::copy(&file, &part)?;
+            fs::rename(&part, &copy)?;
         }
         let missing = file.ancestors().skip(1).take_while(|it| !it.exists());
         self.folders.extend(missing.map(Path::to_path_buf));
@@ -2010,21 +2113,19 @@ impl<'a> Journal<'a> {
     fn changed(&self) -> BTreeSet<PathBuf> {
         self.noted
             .iter()
-            .enumerate()
-            .filter(|(index, (path, existed))| {
+            .filter(|(path, existed)| {
                 *existed
-                    && fs::read(self.paths.codex.join(path)).ok()
-                        != fs::read(self.copy(*index)).ok()
+                    && fs::read(self.paths.codex.join(path)).ok() != fs::read(self.copy(path)).ok()
             })
-            .map(|(_, (path, _))| path.clone())
+            .map(|(path, _)| path.clone())
             .collect()
     }
 
     /// As much as can be, whatever goes wrong with one file.
     fn undo(&self) -> Result<()> {
         let mut result = Ok(());
-        for (index, (path, existed)) in self.noted.iter().enumerate().rev() {
-            result = result.and(self.put_back(index, path, *existed));
+        for (path, existed) in self.noted.iter().rev() {
+            result = result.and(self.put_back(path, *existed));
         }
         // Those that hold something else stay
         for folder in self.folders.iter().rev() {
@@ -2033,7 +2134,7 @@ impl<'a> Journal<'a> {
         result
     }
 
-    fn put_back(&self, index: usize, path: &Path, existed: bool) -> Result<()> {
+    fn put_back(&self, path: &Path, existed: bool) -> Result<()> {
         let file = self.paths.codex.join(path);
         if !existed {
             if file.is_file() {
@@ -2041,19 +2142,7 @@ impl<'a> Journal<'a> {
             }
             return Ok(());
         }
-        let copy = self.copy(index);
-        let temporary = self.paths.codex.join(&self.temporary[path]);
-        atomic_write_through(
-            &file,
-            &fs::read(&copy)?,
-            &self.paths.state,
-            Some(&temporary),
-        )?;
-        let permissions = fs::metadata(&copy)?.permissions();
-        if fs::metadata(&file)?.permissions() != permissions {
-            fs::set_permissions(&file, permissions)?;
-        }
-        Ok(())
+        put_copy_back(self.paths, &self.copy(path), path, &self.temporary[path])
     }
 }
 
@@ -2069,7 +2158,10 @@ fn finish_restore(paths: &Paths, restoring: &Restoring) -> Result<()> {
     }
     let mut state = ManagedState::load(paths)?;
     state.restoring = None;
-    state.save(paths)
+    state.save(paths)?;
+    // Whatever is left goes with the next restore
+    let _ = remove_copies(paths);
+    Ok(())
 }
 
 /// A name for each of `files` while it is written, in the Codex home. They are

@@ -32,6 +32,11 @@ impl Paths {
         self.state.join("profiles.toml")
     }
 
+    /// The files that a restore replaces or deletes, until it is finished.
+    pub fn restore_copies(&self) -> PathBuf {
+        self.state.join("restore")
+    }
+
     pub fn state_file(&self) -> PathBuf {
         self.state.join("state.json")
     }

@@ -3,7 +3,7 @@ use crate::fsutil::{atomic_write, read_or_empty};
 use crate::paths::Paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ManagedState {
@@ -50,6 +50,10 @@ pub struct Restoring {
     /// Files that git excluded, which a half replaced `.gitignore` may not say
     #[serde(default)]
     pub excluded: BTreeSet<String>,
+    /// The files it replaces or deletes, and the names of their copies: git may
+    /// exclude one by the rules that are restored
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copies: BTreeMap<String, String>,
 }
 
 fn additive() -> RestoreMode {

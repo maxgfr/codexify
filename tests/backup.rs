@@ -1261,6 +1261,53 @@ fn an_interrupted_restore_goes_on_as_it_began() {
 }
 
 #[test]
+fn an_interrupted_restore_still_checks_what_it_changed() {
+    // FR-006 killed before git was asked about them, the files that the new rules
+    // protect stayed deleted or replaced: the next run did not know of them.
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("AGENTS.md", "# Agents");
+        world.put("rules/local", "private*\n");
+        let settings = "[core]\n\texcludesFile = ../../rules/local\n";
+        world.put("skills/settings", settings);
+        world.ok(PUSH);
+        world.publish_as_before("skills/x/private", "from the backup");
+        for name in ["rules/local", "skills/settings"] {
+            fs::remove_file(world.codex.join(name)).unwrap();
+        }
+        world.put("skills/x/private", "local");
+        world.put("skills/x/private-too", "local");
+        world.put("skills/x/private-new", "local");
+        world.put("skills/mine", "local");
+        let skill = world.codex.join("skills/x");
+        world.git(&skill, &["init", "--quiet"]);
+        world.git(&skill, &["config", "include.path", "../../settings"]);
+        // More than once, and the copies are still those of the first time
+        for _ in 0..2 {
+            interrupt(&world, PULL);
+            assert!(world.read("skills/x/private-too").is_none());
+        }
+        // What the user did since is not undone
+        world.put("skills/x/private-new", "newer");
+        let said = world.ok(PULL);
+        assert_eq!(world.read("skills/x/private-new").as_deref(), Some("newer"));
+        for name in ["skills/x/private", "skills/x/private-too"] {
+            assert_eq!(
+                world.read(name).as_deref(),
+                Some("local"),
+                "{backend:?} {name}\n{said}"
+            );
+            assert!(said.contains(name), "{said}");
+        }
+        assert!(world.read("skills/mine").is_none());
+        assert!(!world.is_restoring());
+        assert!(!world.state.join("restore").exists());
+        world.ok(PUSH);
+        assert!(!world.published().contains("skills/x/private-too"));
+    }
+}
+
+#[test]
 fn an_interrupted_restore_deletes_no_file_but_its_own() {
     // FR-006 every file with a name like those of Codexify was deleted.
     for backend in BACKENDS {
