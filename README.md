@@ -159,7 +159,7 @@ codexify backup init gist new
 codexify backup push
 ```
 
-Gist files are flattened with a manifest so directories round-trip. Repository and gist data replace the local allow-list by default. Use additive mode to retain local allow-listed files absent remotely:
+Gist files are flattened with a manifest so directories round-trip. A gist takes no empty file: their names are kept in a list, which version 0.5.2 and older do not read. Repository and gist data replace the local allow-list by default. Use additive mode to retain local allow-listed files absent remotely:
 
 ```sh
 codexify backup pull             # show diff, ask, mirror restore

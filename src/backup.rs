@@ -28,6 +28,7 @@ use walkdir::WalkDir;
 const BACKUP_HOOK_STATUS: &str = "Codexify config backup";
 const BACKUP_HOOK_ARGS: &[&str] = &["backup", "push", "--quiet", "--timeout", "5"];
 const GIST_EXECUTABLES: &str = "codexify-executables.json";
+const GIST_EMPTY_FILES: &str = "codexify-empty-files.json";
 const HOME_TOKEN: &[u8] = b"$CODEXIFY_HOME$";
 const ESCAPE_TOKEN: &[u8] = b"$CODEXIFY_ESCAPE$";
 
@@ -1426,6 +1427,7 @@ fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
     let mut files = Map::new();
     let mut manifest = BTreeMap::new();
     let mut executables = Vec::new();
+    let mut empty_files = Vec::new();
     for entry in WalkDir::new(snapshot) {
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -1436,11 +1438,13 @@ fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
         if command::is_executable(entry.path()) {
             executables.push(relative.clone());
         }
+        let content = fs::read(entry.path())?;
+        if content.is_empty() {
+            empty_files.push(relative);
+            continue;
+        }
         manifest.insert(flat.clone(), relative);
-        files.insert(
-            flat,
-            json!({"content": hex_encode(&fs::read(entry.path())?)}),
-        );
+        files.insert(flat, json!({"content": hex_encode(&content)}));
     }
     files.insert(
         "codexify-manifest.json".to_owned(),
@@ -1451,15 +1455,18 @@ fn push_gist(source: &Source, config: &BackupConfig, snapshot: &Path, bounded: b
     if existing.get("public").and_then(Value::as_bool) != Some(false) {
         bail!("backup requires a secret gist");
     }
-    // A gist has no file modes. Kept out of the manifest, which older versions
-    // read as a list of files.
-    if !executables.is_empty() {
-        files.insert(
-            GIST_EXECUTABLES.to_owned(),
-            json!({"content": serde_json::to_string_pretty(&executables)?}),
-        );
-    } else if existing["files"].get(GIST_EXECUTABLES).is_some() {
-        files.insert(GIST_EXECUTABLES.to_owned(), Value::Null);
+    // A gist has no file modes and takes no empty file. Kept out of the
+    // manifest, which older versions read as a list of files.
+    for (name, list) in [
+        (GIST_EXECUTABLES, executables),
+        (GIST_EMPTY_FILES, empty_files),
+    ] {
+        if !list.is_empty() {
+            let content = serde_json::to_string_pretty(&list)?;
+            files.insert(name.to_owned(), json!({"content": content}));
+        } else if existing["files"].get(name).is_some() {
+            files.insert(name.to_owned(), Value::Null);
+        }
     }
     let old_manifest = manifest_of(&existing)?;
     let published = names_in_history(
@@ -1506,16 +1513,34 @@ fn pull_gist(config: &BackupConfig, snapshot: &Path) -> Result<()> {
         .context("gist does not contain codexify-manifest.json")?;
     let manifest: BTreeMap<String, String> =
         serde_json::from_str(&gist_file_content(manifest_file)?)?;
-    let executables: BTreeSet<String> = match files.get(GIST_EXECUTABLES) {
-        Some(file) => serde_json::from_str(&gist_file_content(file)?)?,
-        None => BTreeSet::new(),
+    let list = |name: &str| -> Result<BTreeSet<String>> {
+        match files.get(name) {
+            Some(file) => Ok(serde_json::from_str(&gist_file_content(file)?)?),
+            None => Ok(BTreeSet::new()),
+        }
     };
-    for (flat, relative) in &manifest {
+    let executables = list(GIST_EXECUTABLES)?;
+    // An older version leaves the list as it was: what has a content since is
+    // in the manifest.
+    let mut empty_files = list(GIST_EMPTY_FILES)?;
+    for relative in manifest.values() {
+        empty_files.remove(relative);
+    }
+    let with_content = manifest
+        .iter()
+        .map(|(flat, relative)| (relative, Some(flat)));
+    let without = empty_files.iter().map(|relative| (relative, None));
+    for (relative, flat) in with_content.chain(without) {
         let safe = safe_relative(relative)?;
-        let file = files
-            .get(flat)
-            .with_context(|| format!("gist file '{flat}' is missing"))?;
-        let content = hex_decode(&gist_file_content(file)?)?;
+        let content = match flat {
+            Some(flat) => {
+                let file = files
+                    .get(flat)
+                    .with_context(|| format!("gist file '{flat}' is missing"))?;
+                hex_decode(&gist_file_content(file)?)?
+            }
+            None => Vec::new(),
+        };
         let target = write_new(snapshot, &safe, &content)?;
         if executables.contains(relative) {
             make_executable(&target)?;

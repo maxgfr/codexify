@@ -217,6 +217,7 @@ impl World {
             if content.is_null() {
                 files.remove(name);
             } else {
+                assert_ne!(content["content"], "", "GitHub takes no empty file");
                 files.insert(name.clone(), content.clone());
             }
         }
@@ -261,12 +262,13 @@ impl World {
                 .collect(),
             Backend::Gist => {
                 let gist = self.gist();
-                let manifest = gist["files"]["codexify-manifest.json"]["content"]
-                    .as_str()
-                    .unwrap_or("{}");
+                let content = |name: &str| gist["files"][name]["content"].as_str();
+                let manifest = content("codexify-manifest.json").unwrap_or("{}");
+                let empty = content("codexify-empty-files.json").unwrap_or("[]");
                 serde_json::from_str::<BTreeMap<String, String>>(manifest)
                     .unwrap()
                     .into_values()
+                    .chain(serde_json::from_str::<Vec<String>>(empty).unwrap())
                     .collect()
             }
         }
@@ -950,6 +952,39 @@ fn an_executable_file_stays_one_whatever_git_is_told_about_modes() {
     world.ok(PULL);
     let mode = fs::metadata(&script).unwrap().permissions().mode();
     assert_ne!(mode & 0o100, 0);
+}
+
+#[test]
+fn an_empty_file_is_restored() {
+    for backend in BACKENDS {
+        let world = World::new(backend);
+        world.put("skills/demo/SKILL.md", "demo\n");
+        world.put("skills/demo/__init__.py", "");
+        world.put("skills/demo/run.sh", "");
+        let script = world.codex.join("skills/demo/run.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        world.ok(&["backup", "push"]);
+        fs::remove_dir_all(world.codex.join("skills")).unwrap();
+        world.ok(&["backup", "pull", "--yes"]);
+        assert_eq!(world.read("skills/demo/__init__.py").as_deref(), Some(""));
+        assert_eq!(world.read("skills/demo/run.sh").as_deref(), Some(""));
+        let mode = fs::metadata(&script).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0);
+
+        // It has a content now, then it is gone.
+        world.put("skills/demo/__init__.py", "import demo\n");
+        world.ok(&["backup", "push"]);
+        world.put("skills/demo/__init__.py", "");
+        world.ok(&["backup", "pull", "--yes"]);
+        assert_eq!(
+            world.read("skills/demo/__init__.py").as_deref(),
+            Some("import demo\n")
+        );
+        fs::remove_file(&script).unwrap();
+        world.ok(&["backup", "push"]);
+        world.ok(&["backup", "pull", "--yes"]);
+        assert_eq!(world.read("skills/demo/run.sh"), None);
+    }
 }
 
 #[test]
@@ -2211,9 +2246,10 @@ impl World {
                     .into_iter()
                     .map(|name| {
                         let flat: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+                        // None is an empty file: what is lost would differ from here.
                         let content = gist["files"][format!("codexify-{flat}")]["content"]
                             .as_str()
-                            .unwrap();
+                            .unwrap_or_default();
                         let content = (0..content.len() / 2)
                             .map(|at| u8::from_str_radix(&content[at * 2..][..2], 16).unwrap())
                             .collect();
