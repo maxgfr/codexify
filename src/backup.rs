@@ -605,11 +605,14 @@ pub fn pull(paths: &Paths, yes: bool, additive_override: bool) -> Result<()> {
     }
     let temp = tempfile::tempdir()?;
     let snapshot = temp.path().join("codex");
-    match config.backend {
+    let only_named = match config.backend {
         Backend::Repo => pull_repo(paths, &config, &snapshot)?,
-        Backend::Gist => pull_gist(&config, &snapshot)?,
-    }
-    restore_snapshot(paths, &snapshot, config.mode, yes)?;
+        Backend::Gist => {
+            pull_gist(&config, &snapshot)?;
+            Vec::new()
+        }
+    };
+    restore_snapshot(paths, &snapshot, &only_named, config.mode, yes)?;
     println!("Backup restored. Local Codexify hooks were reattached when enabled.");
     Ok(())
 }
@@ -1139,7 +1142,9 @@ fn unfaithful_in_index(git: &Git, snapshot: &Path) -> Result<Vec<String>> {
     Ok(wrong.into_iter().collect())
 }
 
-fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()> {
+/// Make the snapshot, and give the directories that the backup has only a name
+/// for: 0.4.0 recorded a skill that is a checkout as a submodule.
+fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<Vec<PathBuf>> {
     let git = prepare_repo(paths, &config.target, false, false)?;
     let source = git.work().join("codex");
     if !source
@@ -1149,16 +1154,18 @@ fn pull_repo(paths: &Paths, config: &BackupConfig, snapshot: &Path) -> Result<()
         bail!("remote repository does not contain a codex/ snapshot");
     }
     copy_tree(&source, snapshot)?;
-    refuse_names_that_meet(
-        &source,
-        git.bytes(&["ls-files", "--stage", "-z", "--", "."])?
+    let entries = git.bytes(&["ls-files", "--stage", "-z", "--", "."])?;
+    let names = |mode: &'static [u8]| {
+        entries
             .split(|byte| *byte == 0)
-            // Regular files, and no submodule
-            .filter(|entry| entry.starts_with(b"100"))
+            .filter(move |entry| entry.starts_with(mode))
             .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
             .filter_map(|name| path_from_git(name).ok())
-            .filter_map(|name| Some(name.strip_prefix("codex").ok()?.to_path_buf())),
-    )
+            .filter_map(|name| Some(name.strip_prefix("codex").ok()?.to_path_buf()))
+    };
+    // Regular files, and no submodule
+    refuse_names_that_meet(&source, names(b"100"))?;
+    Ok(names(b"160").collect())
 }
 
 fn one_file(one: &Path, other: &Path, root: &Path) -> String {
@@ -1847,12 +1854,33 @@ fn restore_diff(paths: &Paths, snapshot: &Path, plan: &RestorePlan) -> Result<Ve
     Ok(changes)
 }
 
-fn restore_snapshot(paths: &Paths, snapshot: &Path, mode: RestoreMode, yes: bool) -> Result<()> {
+/// `only_named` are the directories of the backup whose files it does not have.
+fn restore_snapshot(
+    paths: &Paths,
+    snapshot: &Path,
+    only_named: &[PathBuf],
+    mode: RestoreMode,
+    yes: bool,
+) -> Result<()> {
     let mut state = ManagedState::load(paths)?;
     if let Some(interrupted) = &state.restoring {
         remove_temporary_files(paths, interrupted)?;
     }
-    let plan = plan_restore(paths, snapshot, &mode, state.restoring.as_ref())?;
+    let mut plan = plan_restore(paths, snapshot, &mode, state.restoring.as_ref())?;
+    let unknown: BTreeSet<_> = only_named
+        .iter()
+        .filter(|directory| plan.delete.iter().any(|file| file.starts_with(directory)))
+        .map(|directory| directory.to_string_lossy().into_owned())
+        .collect();
+    if !unknown.is_empty() {
+        println!("Left as they are, because the backup has their names but not their files:");
+        print_list(&unknown);
+        plan.delete.retain(|file| {
+            !only_named
+                .iter()
+                .any(|directory| file.starts_with(directory))
+        });
+    }
     let changes = restore_diff(paths, snapshot, &plan)?;
     if !plan.kept_rules.is_empty() {
         println!("Left as they are, because they tell git what to ignore on this machine:");

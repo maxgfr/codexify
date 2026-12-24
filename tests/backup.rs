@@ -1764,6 +1764,30 @@ fn a_checkout_that_was_a_submodule_of_the_backup_does_not_stop_a_push() {
     }
 }
 
+#[test]
+fn a_restore_keeps_the_files_of_a_skill_that_the_backup_only_names() {
+    // FR-006 0.4.0 recorded a checkout as a submodule, without its files. A mirror
+    // restore took them for deleted.
+    let world = World::new(Backend::Repo);
+    world.edit_remote(|codex| {
+        write(&codex.join("AGENTS.md"), "# Remote");
+        let skill = codex.join("skills/x");
+        write(&skill.join("a"), "text");
+        world.git(&skill, &["init", "--quiet"]);
+        world.git(&skill, &["add", "a"]);
+        let args = ["-c", "commit.gpgSign=false", "commit", "-qm", "skill"];
+        world.git(&skill, &args);
+    });
+    world.put("AGENTS.md", "# Here");
+    world.put("skills/x/a", "text");
+    world.put("skills/xy", "not in the backup");
+    let pulled = world.ok(PULL);
+    assert_eq!(world.read("AGENTS.md").as_deref(), Some("# Remote"));
+    assert_eq!(world.read("skills/x/a").as_deref(), Some("text"));
+    assert_eq!(world.read("skills/xy"), None);
+    assert!(pulled.contains("  skills/x\n"), "{pulled}");
+}
+
 /// Run `during` while a restore waits for its answer, which is yes.
 fn pull_while(world: &World, during: impl FnOnce()) -> (bool, String) {
     let mut child = world
