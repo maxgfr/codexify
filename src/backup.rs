@@ -1367,7 +1367,7 @@ fn names_in_history(
     let mut history = PushOutcome::load(paths).gist;
     history.names.extend(manifest.values().cloned());
     // The newest first. That one is `gist` itself.
-    let mut listed = gist.get("history").and_then(&versions).unwrap_or_default();
+    let mut listed = gist.get("history").and_then(versions).unwrap_or_default();
     let current = listed.first().cloned();
     let mut end = listed
         .iter()
