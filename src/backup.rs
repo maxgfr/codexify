@@ -2265,7 +2265,7 @@ fn encode_portable(input: &[u8], home: &[u8]) -> Vec<u8> {
             output.extend_from_slice(ESCAPE_TOKEN);
             output.push(b'H');
             index += HOME_TOKEN.len();
-        } else if !home.is_empty() && input[index..].starts_with(home) {
+        } else if is_home(&input[index..], home) {
             output.extend_from_slice(HOME_TOKEN);
             index += home.len();
         } else {
@@ -2297,6 +2297,16 @@ fn decode_portable(input: &[u8], home: &[u8]) -> Vec<u8> {
             output.push(input[index]);
             index += 1;
         }
+/// Whether `input` begins with the home as a whole, and not with a longer name:
+/// `/home/ann` is not in `/home/anna`.
+fn is_home(input: &[u8], home: &[u8]) -> bool {
+    let continues = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    !matches!(home, b"" | b"/")
+        && input
+            .strip_prefix(home)
+            .is_some_and(|rest| home.ends_with(b"/") || !rest.first().is_some_and(continues))
+}
+
     }
     output
 }
@@ -2751,3 +2761,32 @@ mod tests {
         assert_eq!(hex_decode(&hex_encode(bytes)).unwrap(), bytes);
     }
 }
+    #[test]
+    fn only_a_whole_home_path_is_made_portable() {
+        // FR-006 `/home/anna` was restored as `/home/boba` under `/home/bob`.
+        let home = b"/home/ann";
+        for path in [
+            "/home/anna/x",
+            "/home/ann-old/x",
+            "/home/ann_2",
+            "/home/ann2",
+        ] {
+            assert_eq!(encode_portable(path.as_bytes(), home), path.as_bytes());
+        }
+        for (path, moved) in [
+            (
+                "PATH=/home/ann/bin:/home/ann",
+                "PATH=/home/bob/bin:/home/bob",
+            ),
+            ("-I/home/ann/x, /home/ann.", "-I/home/bob/x, /home/bob."),
+        ] {
+            let encoded = encode_portable(path.as_bytes(), home);
+            assert_eq!(decode_portable(&encoded, b"/home/bob"), moved.as_bytes());
+        }
+        // With a slash at its end the home is whole already, and `/` alone is in
+        // every path and URL
+        let encoded = encode_portable(b"/home/ann/x", b"/home/ann/");
+        assert_eq!(decode_portable(&encoded, b"/home/ann/"), b"/home/ann/x");
+        assert_eq!(encode_portable(b"https://a.b/c", b"/"), b"https://a.b/c");
+    }
+
