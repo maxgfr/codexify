@@ -60,6 +60,7 @@ pub fn dispatch(paths: &Paths, args: Vec<OsString>) -> Result<i32> {
             println!("Codexify:    {}", paths.state.display());
             Ok(0)
         }
+        Some("purge") if args.len() > 1 => bail!("usage: codexify purge"),
         Some("purge") => purge(paths),
         _ => launch(paths, args),
     }

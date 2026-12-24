@@ -2060,3 +2060,23 @@ fn reset_restores_the_comment_of_a_removed_setting() {
     sandbox.command().arg("reset").assert().success();
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
 }
+
+#[test]
+fn purge_takes_no_argument() {
+    // FR-001 `purge --help` and `purge --dry-run` deleted everything.
+    let sandbox = Sandbox::new();
+    sandbox
+        .command()
+        .args(["caffeine", "on"])
+        .assert()
+        .success();
+    for argument in ["--help", "--dry-run"] {
+        sandbox
+            .command()
+            .args(["purge", argument])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("usage: codexify purge"));
+        assert!(sandbox.state.join("state.json").exists(), "{argument}");
+    }
+}
